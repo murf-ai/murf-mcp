@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from murf_mcp.setup_docs_mcp.constants import SERVER_NAME
 
@@ -43,7 +43,7 @@ def upsert_server(
     name: str = SERVER_NAME,
     allow_missing_key: bool = False,
     dry_run: bool = False,
-) -> str:
+) -> Literal["merged", "created", "updated"]:
     """
     Merge `entry` under mcpServers[name], always rewriting our server.
 

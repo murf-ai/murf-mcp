@@ -1,227 +1,178 @@
-#!/usr/bin/env python3.11
+#!/usr/bin/env python3
+"""
+Add the Murf MCP server to Claude Desktop's config (macOS and Windows).
 
+Nothing else needs installing: audio is mixed and encoded in Python (soundfile bundles
+its own audio library), so FFmpeg is not required.
+"""
+
+import getpass
 import json
 import os
 import platform
-import subprocess
+import shutil
 import sys
-import tempfile
-import urllib.request
-import zipfile
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
+
 
 class InstallationError(Exception):
     """Custom exception for installation errors."""
-    pass
+
 
 def get_uvx_path() -> str:
-    """Get the path to uvx executable.
-    
-    Returns:
-        str: Path to uvx executable
+    """Full path to uvx, so Claude Desktop finds it without the shell's PATH."""
+    path = shutil.which("uvx")
+    if path:
+        return path
+    print("Warning: uvx not found in PATH, defaulting to 'uvx'. Install uv: https://docs.astral.sh/uv/")
+    return "uvx"
+
+
+def _load_config(original: Optional[bytes], config_path: Path) -> dict:
+    """Parse the existing config. Never guesses: a file we can't read is left alone."""
+    if original is None or not original.strip():
+        return {}
+    try:
+        config = json.loads(original.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise InstallationError(
+            f"{config_path} is not valid JSON ({e}). It was left unchanged so your other "
+            "settings are kept. Fix or remove the file, then run this setup again."
+        ) from e
+    if not isinstance(config, dict) or not isinstance(config.get("mcpServers", {}), dict):
+        raise InstallationError(
+            f"{config_path} has an unexpected layout. It was left unchanged; add the Murf "
+            "server to its \"mcpServers\" section by hand."
+        )
+    return config
+
+
+def _write_config(config_path: Path, text: str, original: Optional[bytes]) -> None:
     """
-    try:
-        os_type = platform.system()
-        command = 'which' if os_type in ("Linux", "Darwin") else 'where'
-        result = subprocess.run([command, 'uvx'], capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-    except subprocess.CalledProcessError:
-        print("Warning: uvx not found in PATH, defaulting to 'uvx'")
-        return "uvx"
-
-def update_config_file(config_path: Path) -> None:
-    """Update Claude Desktop config with Murf MCP settings.
-    
-    Args:
-        config_path: Path to config file
-        
-    Raises:
-        FileNotFoundError: If config file not found
-        json.JSONDecodeError: If config file is invalid JSON
+    Write the config atomically. If anything goes wrong, put back exactly what the user
+    had (kept in memory), or remove the file if it didn't exist before.
     """
-    if not config_path.exists():
-        print(f"Config file does not exist at {config_path}")
-        new_path = Path(input("Please enter the full path to the config file: "))
-        if new_path.exists():
-            update_config_file(new_path)
-            return
-        raise FileNotFoundError(f"Config file not found at {config_path}")
-
-    print("Config file exists")
-    
-    murf_api_key = input("Please enter your Murf API key: ")
-    
+    temp = config_path.with_name(f".{config_path.name}.{os.getpid()}.tmp")
     try:
-        config = json.loads(config_path.read_text())
-    except json.JSONDecodeError:
-        print("Config file is invalid JSON. Re-writing config file...")
-        config = {}
-    
-    config.setdefault("mcpServers", {})
-    
-    uvx_path = get_uvx_path()
-    config["mcpServers"]["Murf"] = {
-        "command": uvx_path,
-        "args": ["murf-mcp"],
-        "env": {"MURF_API_KEY": murf_api_key}
-    }
-    
-    config_path.write_text(json.dumps(config, indent=2))
-    print("Config file updated successfully")
-
-def detect_shell_config() -> Path:
-    """Detect appropriate shell config file.
-    
-    Returns:
-        Path: Path to shell config file
-    """
-    shell = os.environ.get("SHELL", "")
-    home = Path.home()
-
-    if "zsh" in shell:
-        return home / ".zshrc"
-    elif "bash" in shell:
-        return home / ".bashrc"
-    return home / ".profile"
-
-def install_ffmpeg_windows() -> None:
-    """Install FFmpeg on Windows."""
-    def update_shell_config(ffmpeg_dir: str, config_file: Path) -> None:
-        marker = "# >>> Added by murf-mcp to include ffmpeg from uv <<<"
-        export_line = f'export PATH="{ffmpeg_dir}:$PATH"'
-
-        if config_file.exists() and marker in config_file.read_text():
-            print("✅ ffmpeg path already set in shell config")
-            return
-
-        with config_file.open("a") as f:
-            f.write(f"\n{marker}\n{export_line}\n# <<< End of murf-mcp changes >>>\n")
-
-        print(f"✅ ffmpeg path added to {config_file}. Restart your terminal or run:")
-        print(f"   source {config_file}")
-
-    def download_progress(block_num: int, block_size: int, total_size: int) -> None:
-        if total_size > 0:
-            percent = block_num * block_size * 100 / total_size
-            sys.stdout.write(f"\rDownloading: {percent:.2f}%")
-            sys.stdout.flush()
-
-    url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-    install_dir = Path("C:/ffmpeg")
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp_zip:
-        print("Downloading FFmpeg...")
-        urllib.request.urlretrieve(url, tmp_zip.name, reporthook=download_progress)
-        print("\nExtracting FFmpeg...")
-        
-        with zipfile.ZipFile(tmp_zip.name, 'r') as zip_ref:
-            zip_ref.extractall(install_dir)
-
-    try:
-        os.unlink(tmp_zip.name)
-    except OSError as e:
-        print(f"Warning: Could not delete temp file {tmp_zip.name}: {e}")
-
-    subdirs = [d for d in install_dir.iterdir() if d.is_dir()]
-    if not subdirs:
-        raise InstallationError("Could not find extracted FFmpeg directory")
-    
-    bin_path = subdirs[0] / "bin"
-    print(f"Adding {bin_path} to user PATH...")
-
-    try:
-        import winreg as reg
-    except ImportError:
-        print(f"Warning: winreg module not found. Please manually add '{bin_path}' to system PATH")
-        return
-
-    with reg.OpenKey(reg.HKEY_CURRENT_USER, 'Environment', 0, reg.KEY_READ | reg.KEY_WRITE) as key:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(text, encoding="utf-8")
+        os.replace(temp, config_path)
+    except BaseException:
         try:
-            current_path, _ = reg.QueryValueEx(key, 'PATH')
-        except FileNotFoundError:
-            current_path = ''
+            if original is None:
+                config_path.unlink(missing_ok=True)
+            else:
+                config_path.write_bytes(original)
+        except OSError as restore_error:
+            print(f"Warning: could not restore {config_path}: {restore_error}")
+        raise
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
-        path_entries = current_path.split(os.pathsep)
-        bin_path_str = str(bin_path)
-        
-        if bin_path_str not in path_entries:
-            new_path = f"{current_path}{os.pathsep}{bin_path_str}" if current_path else bin_path_str
-            reg.SetValueEx(key, 'PATH', 0, reg.REG_EXPAND_SZ, new_path)
-            print(f"Added {bin_path} to PATH")
-            
-            config_file = detect_shell_config()
-            update_shell_config(bin_path_str, config_file)
-        else:
-            print("FFmpeg path already in PATH")
 
-    print("FFmpeg installed successfully")
+CONFIG_NAME = "claude_desktop_config.json"
 
-def install_macos() -> None:
-    """Install dependencies on macOS."""
-    try:
-        print(f"Python version: {platform.python_version()}")
-        version = platform.python_version()
-        major_minor = '.'.join(version.split('.')[:2])
-        if major_minor != "3.11":
-            print("Python version is not 3.11. Installing 3.11...")
-            subprocess.run(["uv", "run", "--python", "pypy@3.11", "--", "python", "--version"], check=True)
 
-        if subprocess.run(["which", "brew"], capture_output=True).returncode != 0:
-            raise InstallationError("Homebrew is not installed. Please install Homebrew first")
+def _ask_api_key() -> str:
+    key = getpass.getpass("Please enter your Murf API key (input is hidden): ").strip()
+    if not key:
+        raise InstallationError("A Murf API key is required. Get one at https://murf.ai/api/dashboard")
+    return key
 
-        if subprocess.run(["which", "ffmpeg"], capture_output=True).returncode != 0:
-            print("FFmpeg not found. Installing...")
-            subprocess.run(["brew", "install", "ffmpeg"], check=True)
-        else:
-            print("FFmpeg already installed")
 
-        config_path = Path("~/Library/Application Support/Claude/claude_desktop_config.json").expanduser()
-        update_config_file(config_path)
+def _read(config_path: Path) -> Tuple[Optional[bytes], dict]:
+    """The file's exact bytes (kept for restoring) and its parsed contents."""
+    original = config_path.read_bytes() if config_path.exists() else None
+    return original, _load_config(original, config_path)
 
-    except subprocess.CalledProcessError as e:
-        raise InstallationError(f"Command failed: {e.cmd}") from e
 
-def install_windows() -> None:
-    """Install dependencies on Windows."""
-    try:
-        print(f"Python version: {platform.python_version()}")
-        version = platform.python_version()
-        major_minor = '.'.join(version.split('.')[:2])
-        if major_minor != "3.11":
-            print("Python version is not 3.11. Installing 3.11...")
-            subprocess.run(["uv", "run", "--python", "pypy@3.11", "--", "python", "--version"], check=True)
+def _apply(config_path: Path, original: Optional[bytes], config: dict, api_key: str) -> None:
+    config.setdefault("mcpServers", {})["Murf"] = {
+        "command": get_uvx_path(),
+        "args": ["murf-mcp@latest"],
+        "env": {"MURF_API_KEY": api_key}
+    }
+    if original is None:
+        print(f"Config file not found at {config_path}, creating it...")
+    _write_config(config_path, json.dumps(config, indent=2), original)
+    print(f"Config file updated successfully: {config_path}")
 
-        if subprocess.run(["where", "ffmpeg"], capture_output=True).returncode != 0:
-            print("FFmpeg not found. Installing...")
-            install_ffmpeg_windows()
-        else:
-            print("FFmpeg already installed")
 
-        config_path = Path(os.getenv('APPDATA', ''), "Claude", "claude_desktop_config.json")
-        update_config_file(config_path)
+def update_config_file(config_path: Path, api_key: Optional[str] = None) -> None:
+    """Add the Murf MCP server to one Claude Desktop config file.
 
-    except subprocess.CalledProcessError as e:
-        raise InstallationError(f"Command failed: {e.cmd}") from e
+    The original file is kept in memory and restored if the update fails. A config that
+    isn't valid JSON is never overwritten. Asks for the API key if none is given.
+    """
+    original, config = _read(config_path)
+    _apply(config_path, original, config, api_key or _ask_api_key())
+
+
+def update_config_files(config_paths: Sequence[Path]) -> None:
+    """
+    Add the Murf MCP server to every given config file. All files are checked before the
+    key is asked for or anything is written, so one unreadable file changes nothing.
+    """
+    prepared = [(path, *_read(path)) for path in config_paths]
+    api_key = _ask_api_key()
+    for path, original, config in prepared:
+        _apply(path, original, config, api_key)
+    print("Restart Claude Desktop to load the Murf MCP server.")
+
+
+def _windows_config_paths() -> List[Path]:
+    """
+    Claude Desktop for Windows is installed as an MSIX package (Microsoft Store, WinGet
+    and the current installer). Windows redirects such an app's %APPDATA% writes into
+    %LOCALAPPDATA%\\Packages\\Claude_<id>\\LocalCache\\Roaming, and Claude reads its config
+    from there; "LocalCache" is just Windows' name for that per-app folder. Older
+    installs read %APPDATA%\\Claude, which is also what the app's "Edit Config" button
+    opens, so that file is kept in sync too.
+    """
+    paths: List[Path] = []
+    local_appdata = os.getenv("LOCALAPPDATA")
+    if local_appdata:
+        packages = Path(local_appdata) / "Packages"
+        try:
+            packaged = sorted(d for d in packages.glob("Claude_*") if d.is_dir())
+        except OSError:
+            packaged = []
+        paths += [d / "LocalCache" / "Roaming" / "Claude" / CONFIG_NAME for d in packaged]
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        paths.append(Path(appdata) / "Claude" / CONFIG_NAME)
+    if not paths:
+        raise InstallationError("APPDATA is not set; cannot find the Claude Desktop config folder.")
+    return paths
+
+
+def claude_config_paths() -> List[Path]:
+    """Every Claude Desktop config file this OS's installs may read."""
+    system = platform.system()
+    if system == "Darwin":
+        return [Path.home() / "Library" / "Application Support" / "Claude" / CONFIG_NAME]
+    if system == "Windows":
+        return _windows_config_paths()
+    raise InstallationError(
+        f"Automatic setup supports macOS and Windows (this is {system}). Add the server to "
+        "your MCP client's config by hand; see the README."
+    )
+
 
 def main() -> None:
     """Main installation function."""
     try:
-        os_type = platform.system()
-        if os_type == "Linux":
-            sys.exit("Linux installation not supported yet")
-        elif os_type == "Darwin":
-            print("Installing for macOS...")
-            install_macos()
-        elif os_type == "Windows":
-            print("Installing for Windows...")
-            install_windows()
-        else:
-            sys.exit(f"Unsupported OS: {os_type}")
-    except InstallationError as e:
+        print(f"Setting up the Murf MCP server for Claude Desktop ({platform.system()})...")
+        update_config_files(claude_config_paths())
+    except (InstallationError, OSError) as e:
         sys.exit(f"Installation failed: {e}")
-    except Exception as e:
-        sys.exit(f"Unexpected error: {e}")
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")
+
 
 if __name__ == "__main__":
     main()

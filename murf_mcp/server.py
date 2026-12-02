@@ -1,224 +1,204 @@
-import asyncio
-import os
-from pathlib import Path
-from typing import List
+"""The Murf MCP server: tool definitions and entry point."""
 
-from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
-from mcp.types import TextContent
-from murf import AsyncMurf
+from contextlib import asynccontextmanager
+from typing import Annotated, AsyncIterator, List, Literal, Optional
 
-from murf_mcp.model import TTSDetail, TTSSpeaker
-from murf_mcp.utils import (
-    AudioPlayerError,
-    FileMissingError,
-    MurfError,
-    download_and_save_audio,
-    format_voices,
-    get_file_name,
-    open_audio,
-    search_voice,
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from murf_mcp import config, pipeline, storage
+from murf_mcp.manifest import write_subtitles
+from murf_mcp.model import OutputSettings, Speaker, Turn, VoiceQuery
+from murf_mcp.murf_api import MurfAPIError, MurfService
+from murf_mcp.planning import RequestError
+from murf_mcp.utils import format_voices, search_voice
+
+config.quiet_http_logs()
+
+murf = MurfService()
+# Shown to the model instead of the absolute path, which contains the username.
+ROOT = storage.display_path(storage.OUTPUT_ROOT)
+TRASH = f"{ROOT}/{storage.TRASH_FOLDER_NAME}"
+
+
+@asynccontextmanager
+async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
+    """Load the voice catalogs in the background as soon as the server starts."""
+    murf.prefetch_voices()
+    try:
+        yield
+    finally:
+        await murf.aclose()
+
+
+mcp = MCPServer(
+    "Murf",
+    instructions=(
+        "Murf AI text-to-speech. Use recommend_or_search_voices to pick voices, "
+        "text_to_speech to generate a voiceover or conversation into a project folder, "
+        "read_files to browse or play saved files and manage_files to organize them."
+    ),
+    lifespan=lifespan,
 )
-
-load_dotenv()
-api_key = os.getenv("MURF_API_KEY")
-output_dir = os.getenv("MURF_OUTPUT_DIR")
-
-if not api_key:
-    raise ValueError("MURF_API_KEY environment variable is not set.")
-
-
-client = AsyncMurf(
-    api_key=api_key,
-)
-mcp = FastMCP("MurfAi")
 
 
 @mcp.tool(
-    description="""
-    This tool generates audio files from text using the Murf text-to-speech API.
-    You need your Murf API key to use this tool. You can get it from https://murf.ai/api/dashboard
+    description=f"""
+    Generate speech (one voice or a multi-speaker conversation) with Murf and save it as
+    one audio file plus manifest.json (voices, settings, text and word timings).
 
-    For adding pauses between words, you can use pause syntax "[pause <duration>s]" in the text to make the voiceover natural
-    where duration is supported from 0.1 to 5 seconds. Example: [pause 0.5s] will add a 0.5 second pause.
-    
+    Saving: each call creates a numbered folder (e.g. 00-3-dec-2026-8-23pm) in `project`.
+    In a new chat, omit `project` to create a new project folder, then pass the returned
+    project path on later calls in that chat. If the user moves on to clearly unrelated
+    work (a different topic, client or piece), omit `project` again to start a new
+    project folder. Use an older project only if the user asks.
+    Everything is stored under {ROOT}. If generation fails, nothing is saved.
 
-    Args:
-        speakers (List[TTSSpeaker]): List of TTSSpeaker objects containing speaker and voice details.
-            speaker_index (int): Index of the speaker in the speakers list.
-            query (str): Search string with keywords like locale to find a matching voice using: 
-                enum for genders {"male", "female", "nonbinary"}
-                accent
-                voice name
-                locales like en-US, en-UK, es-ES, etc.
-                styles like Conversational, Narration etc
-            Always use query if voice and locale specific styles for the voice are not known
-            voice_id (Optional[str]): Specific voice ID to use. Use only if voice_id explicitly provided by user.
+    Script: one `speakers` entry per person (each keeps one distinct voice; put settings
+    shared by all their lines on the speaker), and `content` as ordered turns that name a
+    speaker_index and may override locale, style, rate or pitch. Long text is split
+    automatically.
 
-        content List[TTSDetail]: List of TTSDetail objects containing text and voice details.
-            text (str): The text to convert to speech.
-            speaker_index [int]: Index of the speaker
-            voice_id (Optional[str]): Specific voice ID to use. If provided, it overrides voice_query, do not use this unless you know the exact voice_id.
-            audio_duration (float): Target duration of the output audio in seconds. Defaults to 0 (auto).
-            channel_type (str): Audio channel type, e.g., "MONO" or "STEREO". Defaults to "MONO".
-            format (str): Audio format, Defaults to "WAV". Every object in the list should have same format. Valid values: MP3, WAV, FLAC, ALAW, ULAW
-            model_version (str): Model version to use for synthesis. Defaults to "GEN2".
-            multi_native_locale (Optional[str]): Preferred language locale for multilingual voices.  Example of valid values: "en-US”, "en-UK”, "es-ES”, etc.
-            pitch (int): Pitch adjustment for the voice. Positive for higher pitch, negative for lower, ranges from -50 to 50.
-            pronunciation_dictionary (Optional[Dict[str, Dict[str, str]]]): Custom pronunciation overrides. Example 1: {"live":{"type": "IPA", "pronunciation": "laɪv"}}. Example 2: {"2022":{"type": "SAY_AS”, "pronunciation”: "twenty twenty two”}}
-            rate (int): Speaking rate adjustment. Positive for faster, negative for slower, ranges from -50 to 50.
-            sample_rate (float): Sample rate in Hz. Defaults to 24000.0. Valid values are 8000, 24000, 44100, 48000
-            style (Optional[str]): Speaking style such as "cheerful", "sad", etc. Always check locale specific styles for the voice are available.
-            variation (int): Variation index for voices that support multiple variants. Defaults to 1, ranges from 0 to 5.
-            
+    Natural conversations: end a turn with "[pause 0.4s]" (0.3 to 0.8s) when another
+    speaker talks next; use 1 to 2s for dramatic beats and no pause for quick back-and-
+    forth. "[pause <0.1 to 5>s]" works anywhere in text.
+
+    Only when the user asks: volume_offset (never set it otherwise), pan (default:
+    speakers spread slightly left/right), subtitles, zero_retention, and other output
+    settings (default MP3, stereo, 44100 Hz).
+
+    Styles and locales must exist for the voice: check with recommend_or_search_voices.
+    Invalid requests return every problem at once; fix them all and call again.
+
+    Length limits ("under 30 seconds"): write the script to fit and generate once. Being a
+    few seconds over is fine; don't regenerate for that. Only if the user asks for an
+    exact fit, adjust rate or trim the text slightly and generate one new version. Never
+    generate several versions of the same audio in one reply.
+
+    After a successful generation, always tell the user in chat the full path of the
+    saved audio file (given in the result), then ask whether they want to listen to it.
+    Only if they say yes, play it with read_files (action "play", that file path).
     """,
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True
+    ),
 )
 async def text_to_speech(
-    speakers: List[TTSSpeaker],
-    content: List[TTSDetail],
-):
-    if not speakers:
-        raise ValueError("The 'speakers' parameter cannot be empty or whitespace.")
-
-    content = [item for item in content if item.text.strip()]
-    if not content:
-        raise ValueError("The 'content' parameter cannot be empty or whitespace.")
-
-    voices = await client.text_to_speech.get_voices()
-
-    for speaker in speakers:
-        if not speaker.voice_id:
-            matched_voice = search_voice(
-                voices=voices,
-                query=speaker.query,
-                voice_id=None,
-                max_results=1,
-            )
-            if matched_voice:
-                speaker.voice_id = matched_voice[0].voice_id
-            else:
-                speaker.voice_id = "en-US-natalie"
-
-    for item in content:
-        if item.speaker_index is not None:
-            if 0 <= item.speaker_index < len(speakers):
-                item.voice_id = speakers[item.speaker_index].voice_id
-            else:
-                raise IndexError(
-                    f"speaker_index {item.speaker_index} is out of range for speakers list."
-                )
-        else:
-            raise ValueError(f"speaker_index is missing for content: {item.text}")
-
-    results = await asyncio.gather(
-        *[
-            client.text_to_speech.generate(
-                text=item.text,
-                voice_id=item.voice_id,
-                audio_duration=item.audio_duration,
-                channel_type=item.channel_type,
-                encode_as_base_64=False,
-                format=item.format,
-                model_version=item.model_version,
-                multi_native_locale=item.multi_native_locale,
-                pitch=item.pitch,
-                pronunciation_dictionary=item.pronunciation_dictionary,
-                rate=item.rate,
-                sample_rate=item.sample_rate,
-                style=item.style,
-                variation=item.variation,
-            )
-            for item in content
-        ]
-    )
-
-    if results:
-        urls = [result.audio_file for result in results if result.audio_file]
-        if not urls:
-            raise ValueError("No audio URLs returned from the API.")
-
-    output_dir = Path.home() / "Desktop"
-
-    filename = get_file_name(content[0].text, 10)
-
-    download_and_save_audio(
-        urls=urls,
-        output_dir=output_dir,
-        output_filename=filename,
-        audio_format=content[0].format.lower(),
-    )
-
-    return TextContent(
-        type="text",
-        text=f"Audio file saved to file_path= {output_dir}/{filename}.{content[0].format.lower()}",
-    )
-
-
-@mcp.tool(
-    description="""
-    Recommends/Searches voices for the given speakers based on user queries. 
-    Can be used before generating text-to-speech for getting locale/language specific voice styles.
-
-    Args:
-        speakers (List[TTSSpeaker]): List of TTSSpeaker with voice query.
-        max_results (int): Maximum number of results to return. Default is 1.
-    """
-)
-async def recommend_or_search_voices(speakers: List[TTSSpeaker], max_results: int = 1):
-    if not speakers:
-        raise ValueError("The 'speakers' parameter cannot be empty or whitespace.")
-
-    voices = await client.text_to_speech.get_voices()
-    recommended_voices = []
-
-    for speaker in speakers:
-        if not speaker.voice_id:
-            if not speaker.query:
-                raise ValueError("Missing voice query for a speaker.")
-
-            matched = search_voice(
-                voices=voices,
-                query=speaker.query,
-                voice_id=None,
-                max_results=max_results,
-            )
-            if matched:
-                speaker.voice_id = matched[0].voice_id
-                recommended_voices.extend(matched)
-            else:
-                speaker.voice_id = "en-US-natalie"
-
-    return TextContent(
-        type="text", text=f"Recommended voices with voice_id: {format_voices(voices)}"
-    )
-
-
-@mcp.tool(
-    description="""
-    Plays the audio file from the given file path using the default audio player of the system.
-    """,
-)
-def play_audio(
-    file_path: str,
-):
-    if not os.path.isfile(file_path):
-        raise ValueError(f"The file {file_path} does not exist.")
-
+    speakers: List[Speaker],
+    content: List[Turn],
+    project: Annotated[
+        Optional[str],
+        Field(description=f"Full path of the project folder inside {ROOT}. Omit in a new chat."),
+    ] = None,
+    output: Optional[OutputSettings] = None,
+) -> str:
     try:
-        open_audio(file_path)
-    except FileMissingError:
-        return TextContent(type="text", text="Audio file is missing")
-    except AudioPlayerError:
-        return TextContent(type="text", text="Audio player not found on the system")
-    except MurfError as e:
-        return TextContent(type="text", text=f"Unknown Murf error: {e}")
-    except Exception as e:
-        return TextContent(type="text", text=f"Unexpected error: {e}")
-
-    return TextContent(type="text", text=f"Audio file {file_path} opened successfully.")
+        result = await pipeline.generate(murf, speakers, content, project, output or OutputSettings())
+    except (storage.StorageError, RequestError, MurfAPIError, pipeline.GenerationError) as e:
+        raise ToolError(str(e)) from e
+    return pipeline.summarize(result)
 
 
-def main():
+@mcp.tool(
+    description="""
+    Find Murf voices by keywords: gender (male, female, nonbinary), accent, voice name,
+    locale (en-US, hi-IN...) or style (Conversational, Narration...). Returns each voice's
+    voice_id, locales and the styles available per locale. Use it before text_to_speech
+    to choose voices, locales and styles.
+    """,
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+)
+async def recommend_or_search_voices(
+    speakers: Annotated[List[VoiceQuery], Field(description="One search per speaker.")],
+    max_results: Annotated[int, Field(ge=1, le=20, description="Voices per search.")] = 3,
+) -> str:
+    for index, speaker in enumerate(speakers):
+        if not speaker.voice_id and not speaker.query:
+            raise ToolError(f"Search {index} needs a 'query' or a 'voice_id'.")
+    try:
+        voices = await murf.get_voices()
+    except MurfAPIError as e:
+        raise ToolError(str(e)) from e
+    sections = []
+    for index, speaker in enumerate(speakers):
+        matched = search_voice(
+            voices=voices, query=speaker.query, voice_id=speaker.voice_id, max_results=max_results
+        )
+        label = speaker.query or speaker.voice_id
+        sections.append(f"Search {index} ({label}):\n{format_voices(matched)}")
+    return "Recommended voices:\n\n" + "\n\n---\n\n".join(sections)
+
+
+_PATH_RULE = f"Every path must be a full path inside {ROOT} (e.g. {ROOT}/my-project)."
+
+
+@mcp.tool(
+    description=f"""
+    Browse the Murf output folder {ROOT}. Never changes anything. {_PATH_RULE}
+
+    Actions:
+    - list: folder contents (recursive=true for all levels). No path = output folder.
+    - read: a text file such as manifest.json (audio files show size and date).
+    - play: open an audio file in the system player.
+    """,
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
+)
+def read_files(
+    action: Literal["list", "read", "play"],
+    path: Annotated[Optional[str], Field(description="Full path inside the output folder.")] = None,
+    recursive: Annotated[bool, Field(description="For list.")] = False,
+) -> str:
+    try:
+        return storage.read_action(action, path, recursive)
+    except storage.StorageError as e:
+        raise ToolError(str(e)) from e
+
+
+@mcp.tool(
+    description=f"""
+    Organize the Murf output folder {ROOT}. {_PATH_RULE}
+
+    Actions:
+    - write: a text file (.json .txt .md .srt .vtt .csv); overwrite=true to replace.
+    - mkdir: create a folder.
+    - move: move or rename path to destination (into it if it's a folder).
+    - delete: a file or folder (recursive=true if not empty). Only when the user asks.
+    - subtitles: build subtitles from a generation's manifest.json (path) into the same
+      folder; format srt, vtt or both. If the result says timings are estimated, tell
+      the user Murf has no word timestamps for that model, so timing is approximate.
+
+    Nothing is deleted permanently: deleted and replaced items go to {TRASH}, where the
+    user can recover them or empty it manually. Items already in the trash, and the
+    trash folder itself, cannot be deleted.
+    """,
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False
+    ),
+)
+def manage_files(
+    action: Literal["write", "mkdir", "move", "delete", "subtitles"],
+    path: Annotated[str, Field(description="Full path inside the output folder.")],
+    destination: Annotated[Optional[str], Field(description="Full target path, for move.")] = None,
+    content: Annotated[Optional[str], Field(description="File text, for write.")] = None,
+    recursive: Annotated[bool, Field(description="For delete.")] = False,
+    overwrite: Annotated[bool, Field(description="For write, move and subtitles.")] = False,
+    format: Annotated[
+        Literal["srt", "vtt", "both"], Field(description="For subtitles.")
+    ] = "srt",
+) -> str:
+    try:
+        if action == "subtitles":
+            return write_subtitles(storage.resolve(path), format, overwrite)
+        return storage.manage_action(action, path, destination, content, recursive, overwrite)
+    except storage.StorageError as e:
+        raise ToolError(str(e)) from e
+
+
+def main() -> None:
     mcp.run(transport="stdio")
 
 

@@ -1,6 +1,6 @@
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from murf_mcp.setup_docs_mcp.constants import DOCS_MCP_URL, SERVER_NAME
 
@@ -106,7 +106,7 @@ def upsert_server(
     name: str = SERVER_NAME,
     allow_missing_key: bool = False,
     dry_run: bool = False,
-) -> str:
+) -> Literal["merged", "created", "updated"]:
     """
     Write [mcp_servers.<name>] with the current docs MCP URL.
 
