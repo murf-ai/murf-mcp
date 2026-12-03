@@ -9,6 +9,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from murf_mcp import config, pipeline, storage
+from murf_mcp.jobs import Job, Jobs
 from murf_mcp.manifest import write_subtitles
 from murf_mcp.model import OutputSettings, Speaker, Turn, VoiceQuery
 from murf_mcp.murf_api import MurfAPIError, MurfService
@@ -18,6 +19,7 @@ from murf_mcp.utils import format_voices, search_voice
 config.quiet_http_logs()
 
 murf = MurfService()
+jobs = Jobs()
 # Shown to the model instead of the absolute path, which contains the username.
 ROOT = storage.display_path(storage.OUTPUT_ROOT)
 TRASH = f"{ROOT}/{storage.TRASH_FOLDER_NAME}"
@@ -30,6 +32,7 @@ async def lifespan(_server: MCPServer) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await jobs.cancel_all()
         await murf.aclose()
 
 
@@ -37,7 +40,8 @@ mcp = MCPServer(
     "Murf",
     instructions=(
         "Murf AI text-to-speech. Use recommend_or_search_voices to pick voices, "
-        "text_to_speech to generate a voiceover or conversation into a project folder, "
+        "text_to_speech to generate a voiceover or conversation into a project folder "
+        "(check_generation collects long ones), "
         "read_files to browse or play saved files and manage_files to organize them."
     ),
     lifespan=lifespan,
@@ -56,6 +60,11 @@ mcp = MCPServer(
     project folder. Use an older project only if the user asks.
     Everything is stored under {ROOT}. If generation fails, nothing is saved.
 
+    Long scripts: if the audio isn't ready within about {config.TOOL_WAIT_SECONDS}s, the
+    result says it is still generating and gives a job_id. Generation continues in the
+    background: call check_generation with that job_id (repeat while it says still
+    generating). Never call text_to_speech again for the same audio meanwhile.
+
     Script: one `speakers` entry per person (each keeps one distinct voice; put settings
     shared by all their lines on the speaker), and `content` as ordered turns that name a
     speaker_index and may override locale, style, rate or pitch. Long text is split
@@ -69,7 +78,9 @@ mcp = MCPServer(
     speakers spread slightly left/right), subtitles, zero_retention, and other output
     settings (default MP3, stereo, 44100 Hz).
 
-    Styles and locales must exist for the voice: check with recommend_or_search_voices.
+    Models: GEN3 is the default; a turn's model_version picks another. Voices, locales
+    and styles can differ per model: check them with recommend_or_search_voices using
+    the same model_version.
     Invalid requests return every problem at once; fix them all and call again.
 
     Length limits ("under 30 seconds"): write the script to fit and generate once. Being a
@@ -94,11 +105,64 @@ async def text_to_speech(
     ] = None,
     output: Optional[OutputSettings] = None,
 ) -> str:
-    try:
-        result = await pipeline.generate(murf, speakers, content, project, output or OutputSettings())
-    except (storage.StorageError, RequestError, MurfAPIError, pipeline.GenerationError) as e:
-        raise ToolError(str(e)) from e
-    return pipeline.summarize(result)
+    progress = pipeline.Progress()
+    job = jobs.start(
+        pipeline.generate(
+            murf, speakers, content, project, output or OutputSettings(), progress
+        ),
+        progress,
+    )
+    return await _report(job)
+
+
+@mcp.tool(
+    description="""
+    Wait for a text_to_speech generation that was still running, by the job_id its
+    result gave. Returns the saved file paths when done (handle them as text_to_speech
+    describes), its error if it failed, or "still generating" again (then call this
+    again).
+    """,
+    annotations=ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    ),
+)
+async def check_generation(
+    job_id: Annotated[str, Field(description="The job_id from text_to_speech.")],
+) -> str:
+    job = jobs.get(job_id)
+    if job is None:
+        raise ToolError(
+            f"No running or recent generation has job_id {job_id!r}. Either the Murf "
+            "server restarted (a generation that was still running then stopped and "
+            "nothing was saved), or it finished long ago. Look for it in the project "
+            "folder with read_files; if it isn't there, tell the user and ask before "
+            "generating it again."
+        )
+    return await _report(job)
+
+
+_GENERATION_ERRORS = (storage.StorageError, RequestError, MurfAPIError, pipeline.GenerationError)
+
+
+async def _report(job: Job) -> str:
+    """Wait a while for the job: its summary, its error, or "still generating"."""
+    if not await jobs.wait(job, config.TOOL_WAIT_SECONDS):
+        return (
+            f"Still generating (job_id: {job.id}): {job.progress.describe()} after "
+            f"{job.elapsed():.0f}s. Nothing is saved yet. It continues in the background: "
+            f"call check_generation with job_id {job.id!r} to wait for it. Do not call "
+            "text_to_speech again for this audio."
+        )
+    if job.cancelled:
+        raise ToolError("The generation was stopped because the Murf server is shutting down.")
+    if isinstance(job.error, _GENERATION_ERRORS):
+        raise ToolError(str(job.error))
+    if job.error is not None:
+        raise ToolError(
+            f"Generation failed unexpectedly ({type(job.error).__name__}); nothing was saved."
+        )
+    assert job.result is not None
+    return pipeline.summarize(job.result)
 
 
 @mcp.tool(
@@ -106,19 +170,25 @@ async def text_to_speech(
     Find Murf voices by keywords: gender (male, female, nonbinary), accent, voice name,
     locale (en-US, hi-IN...) or style (Conversational, Narration...). Returns each voice's
     voice_id, locales and the styles available per locale. Use it before text_to_speech
-    to choose voices, locales and styles.
+    to choose voices, locales and styles, searching the catalog of the model_version you
+    will generate with (GEN3 unless you set one).
     """,
     annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
 )
 async def recommend_or_search_voices(
     speakers: Annotated[List[VoiceQuery], Field(description="One search per speaker.")],
     max_results: Annotated[int, Field(ge=1, le=20, description="Voices per search.")] = 3,
+    model_version: Annotated[
+        Optional[Literal["GEN2", "GEN3"]],
+        Field(description="Model whose voice catalog to search. Omit for the default (GEN3)."),
+    ] = None,
 ) -> str:
     for index, speaker in enumerate(speakers):
         if not speaker.voice_id and not speaker.query:
             raise ToolError(f"Search {index} needs a 'query' or a 'voice_id'.")
     try:
-        voices = await murf.get_voices()
+        model = murf.model_for(model_version)
+        voices = await murf.get_voices(model)
     except MurfAPIError as e:
         raise ToolError(str(e)) from e
     sections = []
@@ -128,7 +198,7 @@ async def recommend_or_search_voices(
         )
         label = speaker.query or speaker.voice_id
         sections.append(f"Search {index} ({label}):\n{format_voices(matched)}")
-    return "Recommended voices:\n\n" + "\n\n---\n\n".join(sections)
+    return f"Recommended {model} voices:\n\n" + "\n\n---\n\n".join(sections)
 
 
 _PATH_RULE = f"Every path must be a full path inside {ROOT} (e.g. {ROOT}/my-project)."

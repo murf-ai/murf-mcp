@@ -268,3 +268,17 @@ def test_format_deduplicates_styles(voices):
 
 def test_format_empty():
     assert format_voices([]) == "No voices available."
+
+
+async def test_search_uses_the_requested_models_catalog(fake_murf, service, monkeypatch):
+    from murf_mcp import server
+    from murf_fakes import make_voice
+
+    monkeypatch.setattr(server, "murf", service)
+    fake_murf.voices_by_model["gen2"] = [make_voice("en-US-oldtimer", "Male")]
+    gen2 = await server.recommend_or_search_voices(
+        speakers=[server.VoiceQuery(query="male")], model_version="GEN2"
+    )
+    assert gen2.startswith("Recommended GEN2 voices") and "en-US-oldtimer" in gen2
+    default = await server.recommend_or_search_voices(speakers=[server.VoiceQuery(query="male")])
+    assert default.startswith("Recommended GEN3 voices") and "en-US-oldtimer" not in default

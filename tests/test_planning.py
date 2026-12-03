@@ -133,3 +133,43 @@ def test_custom_speaker_indexes(voices):
     resolved, plans = plan_request(speakers, [Turn(text="Hi", speaker_index=3)], voices)
     assert plans[0].speaker.voice_id == "en-UK-hazel"
     assert resolved[3].pan == -0.3 and resolved[10].pan == 0.3  # spread by index order
+
+
+def test_turns_are_checked_against_their_models_catalog(voices):
+    # GEN2's catalog lists ken without the Narration style, and has no hazel.
+    gen2 = [make_voice("en-US-ken", "Male", {"en-US": ["Conversational"]}), *voices[:1]]
+    catalogs = {"GEN3": voices, "GEN2": gen2}
+    speakers = [Speaker(voice_id="en-US-ken"), Speaker(voice_id="en-UK-hazel")]
+    turns = [
+        Turn(text="Narrated on Gen3.", speaker_index=0, style="Narration"),
+        Turn(text="Narrated on Gen2.", speaker_index=0, style="Narration", model_version="GEN2"),
+        Turn(text="Hazel on Gen3.", speaker_index=1),
+        Turn(text="Hazel on Gen2.", speaker_index=1, model_version="GEN2"),
+    ]
+    problems = _problems(
+        speakers, turns, voices, turn_models=["GEN3", "GEN2", "GEN3", "GEN2"], catalogs=catalogs
+    )
+    assert len(problems) == 2
+    assert "content[1]" in problems[0] and "style 'Narration' is not available" in problems[0]
+    assert "content[3]" in problems[1] and "not available for model GEN2" in problems[1]
+    assert "recommend_or_search_voices using model_version GEN2" in problems[1]
+
+    # A speaker whose first turn uses GEN2 is looked up in GEN2's catalog.
+    only_gen2 = _problems(
+        [Speaker(voice_id="en-UK-hazel")], [Turn(text="Hi.", speaker_index=0)], voices,
+        turn_models=["GEN2"], catalogs=catalogs,
+    )
+    assert only_gen2[0].startswith("speaker 0: voice_id 'en-UK-hazel' does not exist for model GEN2.")
+
+
+def test_speakers_resolve_in_their_turns_model(voices):
+    # A voice that only GEN2 has is found when the speaker's turns use GEN2.
+    gen2 = [*voices, make_voice("en-US-oldtimer", "Male")]
+    resolved, plans = plan_request(
+        [Speaker(voice_id="en-US-oldtimer")],
+        [Turn(text="Hi.", speaker_index=0, model_version="GEN2")],
+        voices,
+        turn_models=["GEN2"],
+        catalogs={"GEN3": voices, "GEN2": gen2},
+    )
+    assert resolved[0].voice_id == "en-US-oldtimer" and len(plans) == 1

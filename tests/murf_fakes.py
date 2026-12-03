@@ -96,6 +96,7 @@ class FakeMurf:
         word_durations: bool = False,
     ):
         self.voices = voices if voices is not None else default_voices()
+        self.voices_by_model: Dict[str, List[ApiVoice]] = {}  # e.g. {"gen2": [...]}; else voices
         self.gen2_available = gen2_available
         self.clip_ms = clip_ms
         self.word_durations = word_durations
@@ -110,8 +111,10 @@ class FakeMurf:
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/speech/voices":
-            self.voice_requests.append(request.url.params.get("model", ""))
-            return httpx.Response(200, json=[_voice_json(v) for v in self.voices])
+            model = request.url.params.get("model", "")
+            self.voice_requests.append(model)
+            voices = self.voices_by_model.get(model, self.voices)
+            return httpx.Response(200, json=[_voice_json(v) for v in voices])
         if request.url.path == "/v1/speech/generate":
             return await self._generate(json.loads(request.content))
         if str(request.url).startswith(CDN):

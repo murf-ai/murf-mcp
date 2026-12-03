@@ -111,8 +111,8 @@ class Turn(BaseModel):
     )
     model_version: Optional[Literal["GEN2", "GEN3"]] = Field(
         default=None,
-        description="Murf synthesis model. Leave unset to use the model this "
-        "Murf account supports (picked automatically).",
+        description="Murf synthesis model. Leave unset to use GEN3 (the default). "
+        "Set GEN2 only if the user explicitly asks for Gen2.",
     )
 
 

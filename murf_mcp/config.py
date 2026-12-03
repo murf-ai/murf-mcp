@@ -26,24 +26,35 @@ def int_env(name: str, default: int, minimum: int, maximum: int) -> int:
 
 
 # Long text is split at paragraph/sentence/clause boundaries into chunks of at most this
-# many characters. Murf allows 3,000 per request, but shorter requests finish well within
-# the API gateway's timeout and run in parallel.
-MAX_CHARS_PER_CHUNK = int_env("MURF_MAX_CHARS_PER_REQUEST", 1000, 100, MAX_CHARS_PER_REQUEST)
+# many characters. Murf allows 3,000 per request, but its API gateway gives up after
+# about 28 seconds (HTTP 504), and under load Gen3 requests of 450+ characters often
+# take that long. 400-character requests finish well within it and run in parallel.
+MAX_CHARS_PER_CHUNK = int_env("MURF_MAX_CHARS_PER_REQUEST", 400, 100, MAX_CHARS_PER_REQUEST)
 
-# Synthesis requests in flight at once. Murf's Free and Pay-as-you-go plans allow 5
-# concurrent Gen3 requests; staying below that leaves room for other clients on the key.
-MAX_CONCURRENT_REQUESTS = int_env("MURF_MAX_CONCURRENCY", 3, 1, 50)
+# Most synthesis requests in flight at once. Murf's Free and Pay-as-you-go plans allow 5
+# concurrent Gen3 (Synthesize) requests; Enterprise limits are custom, so those accounts
+# can raise this. It is a ceiling: each "429 too many requests" (e.g. another app using
+# the same key) lowers the live limit until Murf stops refusing, and it creeps back up
+# after a run of successes (see AdaptiveLimit in murf_api.py).
+MAX_CONCURRENT_REQUESTS = int_env("MURF_MAX_CONCURRENCY", 5, 1, 50)
 
 # Seconds before a single Murf API call (or clip download) times out.
 REQUEST_TIMEOUT_SECONDS = 120.0
 
+# Longest a text_to_speech or check_generation call waits for a generation before
+# returning "still generating" (the generation keeps running in the server). MCP clients
+# give up on tool calls after a while (often 60s; calls relayed to this computer from
+# another device: 140s), so this stays below that.
+TOOL_WAIT_SECONDS = int_env("MURF_TOOL_WAIT_SECONDS", 45, 5, 3600)
+
 # Synthesis models. Murf's API reference and SDK list GEN2 for Synthesize Speech, the
 # newer guide describes GEN3, and some accounts are GEN3-only (they get 400 "Gen2 is not
-# available for your account. Please set modelVersion to GEN3."). MURF_MODEL_VERSION
-# forces a model; "auto" (default) starts with GEN2 and switches to the model the API
-# asks for, remembering it for the session.
+# available for your account. Please set modelVersion to GEN3."). GEN3 is the default;
+# GEN2 is used only when a request asks for it (model_version) or MURF_MODEL_VERSION
+# forces it. If Murf says the account needs the other model, the server switches to it
+# and remembers that for the session.
 SUPPORTED_MODELS = ("GEN2", "GEN3")
-DEFAULT_MODEL = "GEN2"
+DEFAULT_MODEL = "GEN3"
 # Base64 inline audio (zero retention) is Gen3-only.
 ZERO_RETENTION_MODEL = "GEN3"
 

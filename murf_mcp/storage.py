@@ -186,9 +186,17 @@ def validate_project(project: Optional[str]) -> Optional[Path]:
     return folder
 
 
-def _new_project_path(first_text: str, now: datetime) -> Path:
+def _new_project_dir(first_text: str, now: datetime) -> Path:
+    """Create a new project folder; a name taken meanwhile (two generations finishing at
+    once with the same first words) gets the next free name instead of being shared."""
     name = f"{slugify(first_text, max_words=4)}-{now.day}-{now.strftime('%b').lower()}-{now.year}"
-    return _unique(OUTPUT_ROOT / name)
+    while True:
+        project = _unique(OUTPUT_ROOT / name)
+        try:
+            project.mkdir()
+            return project
+        except FileExistsError:
+            continue
 
 
 def _new_generation_dir(project: Path, now: datetime) -> Path:
@@ -222,12 +230,12 @@ def commit_generation(
     now = datetime.now()
     ensure_root()
     if project is None:
-        project = _new_project_path(first_text, now)
+        project, created_project = _new_project_dir(first_text, now), True
     else:  # re-check: the folder may have changed while the audio was generated
         project = validate_project(str(project))
         assert project is not None
-    created_project = not project.exists()
-    project.mkdir(parents=True, exist_ok=True)
+        created_project = not project.exists()
+        project.mkdir(parents=True, exist_ok=True)
     folder: Optional[Path] = None
     try:
         folder = _new_generation_dir(project, now)
@@ -372,6 +380,8 @@ def move(source: Path, destination: Path, overwrite: bool) -> str:
         return f"{source} is already there."
     if source.is_dir() and source in destination.parents:
         raise StorageError("A folder cannot be moved into itself.")
+    if source.is_file():
+        _check_file_type_kept(source, destination)
     check_portable_names(destination)
     note = ""
     if _same_file(source, destination):
@@ -385,6 +395,25 @@ def move(source: Path, destination: Path, overwrite: bool) -> str:
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(source), str(destination))
     return f"Moved {source} -> {destination}.{note}"
+
+
+def _check_file_type_kept(source: Path, destination: Path) -> None:
+    """
+    A rename can't change what kind of file it is. Otherwise write + move would get around
+    write's text-only rule (x.txt -> run.bat or x.command, which the system would run).
+    Text files may switch between text extensions; any other file keeps its extension.
+    """
+    old, new = source.suffix.lower(), destination.suffix.lower()
+    if old == new or (old in TEXT_EXTENSIONS and new in TEXT_EXTENSIONS):
+        return
+    if old in TEXT_EXTENSIONS:
+        allowed = f"another text extension ({', '.join(sorted(TEXT_EXTENSIONS))})"
+    else:
+        allowed = f"the same extension ({old or 'none'})"
+    raise StorageError(
+        f"Renaming {source.name} to {destination.name} would change its file type. "
+        f"Keep {allowed}."
+    )
 
 
 def _same_file(a: Path, b: Path) -> bool:

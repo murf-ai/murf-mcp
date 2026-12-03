@@ -6,7 +6,7 @@ the whole request in one retry instead of discovering errors one API call at a t
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from murf import ApiVoice
 from rapidfuzz import process
@@ -88,9 +88,24 @@ def _speaker_label(index: int, speaker: Speaker) -> str:
 
 
 def resolve_speakers(
-    speakers: Sequence[Speaker], voices: Sequence[ApiVoice], problems: List[str]
+    speakers: Sequence[Speaker],
+    voices: Sequence[ApiVoice],
+    problems: List[str],
+    speaker_models: Optional[Mapping[int, str]] = None,
+    catalogs: Optional[Mapping[str, Sequence[ApiVoice]]] = None,
 ) -> Dict[int, ResolvedSpeaker]:
-    """Give every speaker a voice. Speakers found by query never share a voice."""
+    """
+    Give every speaker a voice from the catalog of the model its turns use
+    (`catalogs[speaker_models[index]]`), or else from `voices`. Speakers found by query
+    never share a voice.
+    """
+    models, catalog_by_model = speaker_models or {}, catalogs or {}
+
+    def catalog_of(index: int) -> Tuple[Sequence[ApiVoice], str]:
+        model = models.get(index)
+        if model and model in catalog_by_model:
+            return catalog_by_model[model], f" for model {model}"
+        return voices, ""
     indexed: List[Tuple[int, Speaker]] = []
     seen_indexes: Dict[int, int] = {}
     for position, speaker in enumerate(speakers):
@@ -113,11 +128,12 @@ def resolve_speakers(
         if not speaker.voice_id:
             continue
         label = _speaker_label(index, speaker)
-        voice = _find_voice(voices, speaker.voice_id)
+        catalog, in_model = catalog_of(index)
+        voice = _find_voice(catalog, speaker.voice_id)
         if voice is None or not voice.voice_id:
             problems.append(
-                f"{label}: voice_id '{speaker.voice_id}' does not exist. "
-                f"Closest voice IDs: {_closest_ids(voices, speaker.voice_id)}. "
+                f"{label}: voice_id '{speaker.voice_id}' does not exist{in_model}. "
+                f"Closest voice IDs: {_closest_ids(catalog, speaker.voice_id)}. "
                 "Use recommend_or_search_voices to find one."
             )
             continue
@@ -136,11 +152,12 @@ def resolve_speakers(
         if speaker.voice_id:
             continue
         label = _speaker_label(index, speaker)
+        catalog, _ = catalog_of(index)
         if speaker.query:
-            candidates = search_voice(voices, query=speaker.query, max_results=len(voices))
+            candidates = search_voice(catalog, query=speaker.query, max_results=len(catalog))
         else:
-            default = _find_voice(voices, DEFAULT_VOICE_ID)
-            candidates = ([default] if default else []) + list(voices)
+            default = _find_voice(catalog, DEFAULT_VOICE_ID)
+            candidates = ([default] if default else []) + list(catalog)
         voice = next((v for v in candidates if v.voice_id and v.voice_id not in used_by), None)
         if voice is None or not voice.voice_id:
             wanted = f" matching '{speaker.query}'" if speaker.query else ""
@@ -182,13 +199,31 @@ def _styles(voice: ApiVoice, locale: Optional[str]) -> List[str]:
     return list(voice.available_styles or [])
 
 
+def _voice_in_model(
+    speaker: ResolvedSpeaker, model: Optional[str], catalogs: Mapping[str, Sequence[ApiVoice]]
+) -> Optional[ApiVoice]:
+    """The speaker's voice as the turn's model lists it (locales and styles can differ
+    between models). The speaker's own voice when no other catalog applies; None if the
+    model doesn't have the voice."""
+    catalog = catalogs.get(model or "")
+    if catalog is None:
+        return speaker.voice
+    wanted = speaker.voice_id.lower()
+    return next((v for v in catalog if (v.voice_id or "").lower() == wanted), None)
+
+
 def plan_turns(
     turns: Sequence[Turn],
     speakers: Dict[int, ResolvedSpeaker],
     problems: List[str],
     known_speakers: Sequence[int],
+    turn_models: Optional[Sequence[str]] = None,
+    catalogs: Optional[Mapping[str, Sequence[ApiVoice]]] = None,
 ) -> List[TurnPlan]:
-    """Merge speaker defaults into each turn and check it against the voice's catalog."""
+    """
+    Merge speaker defaults into each turn and check it against the voice's catalog: the
+    catalog of the model the turn will use (`turn_models[i]`, looked up in `catalogs`).
+    """
     plans: List[TurnPlan] = []
     for position, turn in enumerate(turns):
         where = f"content[{position}]"
@@ -208,7 +243,15 @@ def plan_turns(
 
         where = f"{where} ({speaker.label}, voice {speaker.voice_id})"
         defaults = speaker.settings
-        voice = speaker.voice
+        model = turn_models[position] if turn_models else None
+        voice = _voice_in_model(speaker, model, catalogs or {})
+        if voice is None:
+            problems.append(
+                f"{where}: this voice is not available for model {model}. Search with "
+                f"recommend_or_search_voices using model_version {model}, or use another "
+                "model_version for this turn."
+            )
+            continue
         ok = True
 
         locale = turn.locale or defaults.locale
@@ -264,8 +307,14 @@ def plan_request(
     turns: Sequence[Turn],
     voices: Sequence[ApiVoice],
     zero_retention: bool = False,
+    turn_models: Optional[Sequence[str]] = None,
+    catalogs: Optional[Mapping[str, Sequence[ApiVoice]]] = None,
 ) -> Tuple[Dict[int, ResolvedSpeaker], List[TurnPlan]]:
-    """Resolve voices and validate every turn. Raises RequestError listing all problems."""
+    """
+    Resolve voices (in `voices`, the default model's catalog) and validate every turn
+    against the catalog of the model it will use. Raises RequestError listing all
+    problems.
+    """
     problems: List[str] = []
     if not speakers:
         problems.append("speakers is empty. Add at least one speaker.")
@@ -274,11 +323,15 @@ def plan_request(
     if problems:
         raise RequestError(problems)
 
-    resolved = resolve_speakers(speakers, voices, problems)
     known = [
         s.speaker_index if s.speaker_index is not None else i for i, s in enumerate(speakers)
     ]
-    plans = plan_turns(turns, resolved, problems, known)
+    # Each speaker's voice is looked up for the model of its first turn.
+    speaker_models: Dict[int, str] = {}
+    for turn, model in zip(turns, turn_models or []):
+        speaker_models.setdefault(turn.speaker_index, model)
+    resolved = resolve_speakers(speakers, voices, problems, speaker_models, catalogs)
+    plans = plan_turns(turns, resolved, problems, known, turn_models, catalogs)
     if zero_retention:
         problems.extend(
             f"content[{position}]: model_version {turn.model_version} cannot be used with "

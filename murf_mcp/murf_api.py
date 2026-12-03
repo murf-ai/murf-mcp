@@ -12,6 +12,7 @@ import asyncio
 import base64
 import binascii
 import importlib.metadata
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -22,14 +23,17 @@ from murf import ApiVoice, AsyncMurf
 from murf.core.api_error import ApiError
 
 from murf_mcp import config
-from murf_mcp.retry import DEFAULT_POLICY, RetryError, RetryPolicy, retry
+from murf_mcp.retry import DEFAULT_POLICY, RetryError, RetryPolicy, retry, retry_after_seconds
 from murf_mcp.subtitles import RawWord
 
 T = TypeVar("T")
 
+# Request timings go to stderr, which Claude Desktop saves as mcp-server-<name>.log.
+log = logging.getLogger(__name__)
+
 # Voice catalogs are cached in memory per model and refreshed in the background.
 VOICE_CACHE_TTL_SECONDS = 60 * 60
-MAX_PARALLEL_DOWNLOADS = 5
+MAX_PARALLEL_DOWNLOADS = 8
 
 
 def _origin() -> str:
@@ -103,8 +107,8 @@ def _status_hint(status: int) -> str:
         return " The Murf subscription has expired or the character quota is used up."
     if status == 429:
         return (
-            " Too many requests at once for this Murf plan (Free and Pay-as-you-go "
-            "allow 5). Try again shortly, or lower MURF_MAX_CONCURRENCY."
+            " Too many requests at once for this Murf plan, even after the server lowered "
+            "its own limit. Another app may be using the same API key; try again shortly."
         )
     if status >= 500:
         return " Murf's service is busy or timed out; try again in a moment."
@@ -169,11 +173,99 @@ def _first_leaf(group: BaseExceptionGroup) -> BaseException:
     return _first_leaf(first) if isinstance(first, BaseExceptionGroup) else first
 
 
+def _error_status(error: BaseException) -> str:
+    """Short reason for the logs: the HTTP status, or the exception type."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
 async def _raise_for_status(response: httpx.Response) -> None:
     """httpx response hook: raise HTTPStatusError (with headers) for 4xx and 5xx."""
     if response.is_error:
         await response.aread()
         response.raise_for_status()
+
+
+# ----------------------------------------------------------------------------- limits
+
+
+class AdaptiveLimit:
+    """
+    Concurrency limit that adapts to the Murf plan. Starts at `maximum`; a 429 (too
+    many requests) lowers it to just below what was in flight, so it settles at what the
+    account allows; after GROW_AFTER successes in a row it rises by one again, up to
+    `maximum`.
+
+    A burst of 429s (every in-flight request refused at once) lowers it only once: a
+    429 for a request that took its slot before the last decrease says nothing new.
+    acquire() returns that request's epoch for throttled() to tell the two apart.
+    """
+
+    GROW_AFTER = 20
+
+    def __init__(self, maximum: int):
+        self.maximum = max(1, maximum)
+        self.limit = self.maximum
+        self.active = 0
+        self._waiters: List["asyncio.Future[None]"] = []
+        self._successes = 0
+        self._epoch = 0  # bumped on every decrease
+
+    async def acquire(self) -> int:
+        while self.active >= self.limit:
+            waiter: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            try:
+                await waiter
+            finally:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+        self.active += 1
+        return self._epoch
+
+    def release(self) -> None:
+        self.active -= 1
+        self._wake()
+
+    def throttled(self, epoch: Optional[int] = None) -> bool:
+        """
+        A request holding a slot (taken at `epoch`) got a 429. Lower the limit below
+        what was in flight, unless it was already lowered since that request started.
+        True if the request should be retried without counting an attempt; False when
+        the limit is already 1 (nothing left to learn, so the 429 is a real failure).
+        """
+        self._successes = 0
+        if epoch is not None and epoch < self._epoch:
+            return True  # part of a burst that already lowered the limit
+        lowered = max(1, min(self.limit, self.active) - 1)
+        if lowered >= self.limit:
+            return False
+        self.limit = lowered
+        self._epoch += 1
+        return True
+
+    def succeeded(self) -> None:
+        self._successes += 1
+        if self.limit < self.maximum and self._successes >= self.GROW_AFTER:
+            self.limit += 1
+            self._successes = 0
+            self._wake()
+
+    def _wake(self) -> None:
+        # Wake every waiter; each re-checks the limit, so order doesn't matter.
+        waiters, self._waiters = self._waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+
+class _Throttled(Exception):
+    """A 429 that lowered the concurrency limit: retried without using up an attempt."""
+
+    def __init__(self, error: httpx.HTTPStatusError):
+        super().__init__(str(error))
+        self.error = error
 
 
 # ----------------------------------------------------------------------------- service
@@ -197,10 +289,9 @@ class MurfService:
         self._api_key = api_key
         self._transport = transport
         self.policy = policy
-        self._max_concurrency = max_concurrency
         self._http: Optional[httpx.AsyncClient] = None
         self._client: Optional[AsyncMurf] = None
-        self._slots: Optional[asyncio.Semaphore] = None
+        self.limit = AdaptiveLimit(max_concurrency)
         self.learned_model: Optional[str] = None
         self._voice_cache: Dict[str, Tuple[float, List[ApiVoice]]] = {}
         self._voice_fetches: Dict[str, "asyncio.Task[List[ApiVoice]]"] = {}
@@ -288,10 +379,9 @@ class MurfService:
 
     # ------------------------------------------------------------------------- speech
 
-    def _request_slots(self) -> asyncio.Semaphore:
-        if self._slots is None:
-            self._slots = asyncio.Semaphore(self._max_concurrency)
-        return self._slots
+    def model_for(self, preferred: Optional[str], zero_retention: bool = False) -> str:
+        """The model a request will be synthesized with (before any switch Murf asks for)."""
+        return self._choose_model(preferred, None, zero_retention)
 
     def _choose_model(
         self, preferred: Optional[str], switched_to: Optional[str], zero_retention: bool
@@ -307,34 +397,71 @@ class MurfService:
         preferred_model: Optional[str] = None,
         zero_retention: bool = False,
         notes: Optional[Set[str]] = None,
+        label: str = "request",
     ) -> Synthesis:
         """
         Synthesize one request (`params` are generate() arguments except the model).
 
         Runs under the shared concurrency limit and retries transient failures. If the
         account can't use the chosen model, switches once to the model Murf asks for
-        (not counted as a failed attempt) and remembers it for the session.
+        (not counted as a failed attempt) and remembers it for the session. A 429 that
+        lowers the concurrency limit is retried without counting as an attempt either.
         """
         switched_to: Optional[str] = None
         attempted: List[str] = []
 
         async def attempt() -> Synthesis:
-            async with self._request_slots():
+            queued = time.monotonic()
+            epoch = await self.limit.acquire()
+            try:
                 # Chosen once a slot is free, so a request that waited in the queue picks
                 # up a model learned by earlier requests.
                 model = self._choose_model(preferred_model, switched_to, zero_retention)
                 attempted.append(model)
-                response = await self.client.text_to_speech.generate(
-                    **params,
-                    # The SDK types this as GEN2 only; the API also accepts GEN3.
-                    model_version=model,  # type: ignore[arg-type]
-                    encode_as_base_64=zero_retention,
-                )
+                started = time.monotonic()
+                where = f"Murf {label}: {model} try {len(attempted)}"
+                waited = f", waited {started - queued:.1f}s for a slot" if started - queued >= 0.1 else ""
+                try:
+                    response = await self.client.text_to_speech.generate(
+                        **params,
+                        # The SDK types this as GEN2 only; the API also accepts GEN3.
+                        model_version=model,  # type: ignore[arg-type]
+                        encode_as_base_64=zero_retention,
+                    )
+                except asyncio.CancelledError:
+                    log.info("%s cancelled after %.1fs%s", where, time.monotonic() - started, waited)
+                    raise
+                except Exception as error:
+                    log.info(
+                        "%s failed after %.1fs%s: %s",
+                        where, time.monotonic() - started, waited, _error_status(error),
+                    )
+                    if (
+                        isinstance(error, httpx.HTTPStatusError)
+                        and error.response.status_code == 429
+                        and self.limit.throttled(epoch)
+                    ):
+                        log.info("Murf: too many requests at once; limit is %d", self.limit.limit)
+                        raise _Throttled(error) from error
+                    raise
+                self.limit.succeeded()
+                log.info("%s ok in %.1fs%s", where, time.monotonic() - started, waited)
+            finally:
+                self.limit.release()
             return _to_synthesis(response, model, zero_retention)
 
         while True:
             try:
                 return await retry(attempt, self.policy)
+            except _Throttled as throttled:
+                requested = retry_after_seconds(throttled.error)
+                if requested is not None and requested > self.policy.max_retry_after:
+                    raise RetryError(
+                        throttled.error, len(attempted),
+                        f"Murf asked to wait {requested:.0f}s before retrying; stopped",
+                    ) from throttled.error
+                await asyncio.sleep(requested if requested is not None else self.policy.backoff(1))
+                continue
             except httpx.HTTPStatusError as error:
                 suggested = suggested_model(error)
                 if switched_to or not suggested or suggested == attempted[-1]:

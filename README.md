@@ -38,8 +38,9 @@ Murf offers 150+ voices across 35+ languages, with multiple speaking styles per 
 
 | Tool | What it does |
 | --- | --- |
-| `text_to_speech` | Generates a voiceover or multi-speaker conversation as one audio file (MP3, WAV, FLAC or OGG; stereo by default), optionally with SRT/VTT subtitles. Each speaker gets a distinct voice and can have their own volume and stereo position. Long scripts are split automatically and generated in parallel. Supports locale, style, rate, pitch, variation, target duration, custom pronunciations and `[pause 0.5s]` pauses. Invalid requests are rejected up front with a plain-text list of every problem. All-or-nothing: if any part fails, nothing is saved. |
-| `recommend_or_search_voices` | Finds voices matching a query (gender, accent, name, locale, style) and returns their voice IDs, supported locales and styles per locale. Read-only. |
+| `text_to_speech` | Generates a voiceover or multi-speaker conversation as one audio file (MP3, WAV, FLAC or OGG; stereo by default), optionally with SRT/VTT subtitles. Each speaker gets a distinct voice and can have their own volume and stereo position. Long scripts are split automatically and generated in parallel; if one takes longer than about 45 seconds, the call returns a `job_id` and generation continues in the background. Supports locale, style, rate, pitch, variation, target duration, custom pronunciations and `[pause 0.5s]` pauses. Invalid requests are rejected up front with a plain-text list of every problem. All-or-nothing: if any part fails, nothing is saved. |
+| `check_generation` | Waits for a long `text_to_speech` generation by its `job_id` and returns the saved file paths (or the error). Read-only. |
+| `recommend_or_search_voices` | Finds voices matching a query (gender, accent, name, locale, style) in a model's catalog (`model_version`, GEN3 by default) and returns their voice IDs, supported locales and styles per locale. Read-only. |
 | `read_files` | Browses the output folder: `list`, `read` (e.g. manifests) and `play`. Read-only, so clients can auto-approve it. |
 | `manage_files` | Organizes the output folder: `write` text files, `mkdir`, `move`/rename, `delete` (to the trash folder) and `subtitles` (build SRT/VTT from a manifest). |
 
@@ -122,9 +123,10 @@ Any client that supports stdio MCP servers works. Use command `uvx`, args `["mur
 | Environment variable | Required | Description |
 | --- | --- | --- |
 | `MURF_API_KEY` | Yes | Your Murf API key. |
-| `MURF_MODEL_VERSION` | No | `auto` (default), `GEN2` or `GEN3`. See [About models](#about-models). |
-| `MURF_MAX_CHARS_PER_REQUEST` | No | Longest text sent in one Murf request, 100–3000. Default `1000`. See [Long text](#long-text). |
-| `MURF_MAX_CONCURRENCY` | No | Murf requests in flight at once. Default `3`. Raise it only if your Murf plan allows more (Free and Pay-as-you-go allow 5). |
+| `MURF_MODEL_VERSION` | No | `auto` (default: GEN3), `GEN2` or `GEN3`. See [About models](#about-models). |
+| `MURF_MAX_CHARS_PER_REQUEST` | No | Longest text sent in one Murf request, 100–3000. Default `400`. See [Long text](#long-text). |
+| `MURF_TOOL_WAIT_SECONDS` | No | How long `text_to_speech` and `check_generation` wait for a generation before answering "still generating", 5–3600. Default `45`. See [Long text](#long-text). |
+| `MURF_MAX_CONCURRENCY` | No | Most Murf requests in flight at once. Default `5`, Murf's Gen3 limit on Free and Pay-as-you-go. Raise it only if your Enterprise plan allows more; the server lowers its live limit automatically if Murf answers 429. |
 
 All of these are settings of this MCP server, set in the `env` block of its config. Only `MURF_API_KEY` is required. The output folder is fixed (see [Output folder](#output-folder)) and not configurable.
 
@@ -168,6 +170,7 @@ murf-mcp-outputs/
 - You can ask the model to organize things: create folders, rename or move outputs (also between projects), read manifests, write notes or scripts as text files, delete files or folders, and play audio. It browses with `read_files` and changes things with `manage_files`.
 - **Nothing is deleted for good.** Deleting moves the item to `trash/` with a timestamp, and files replaced by `overwrite=true` go there too. Recover items by moving them out of `trash/` yourself, and empty it by hand when you like. The server refuses to delete items already in the trash or the trash folder itself.
 - **The server never touches anything outside this folder.** Every path must be a full path (`~/...` works), and it's checked before any file operation: paths outside the folder, `..` tricks and symlinks pointing elsewhere get "Permission denied", and listings skip symlinks. Only text files (`.json .txt .md .srt .vtt .csv`) can be written, audio is only created by `text_to_speech`, and `play` only opens audio files.
+- **A rename can't change a file's type.** `move` lets a text file switch only between text extensions, and every other file (audio included) keeps its extension, so a file written as `.txt` can't become `run.bat` or `x.command`.
 
 ### Conversations
 
@@ -201,14 +204,18 @@ This server uses Murf's non-streaming [Synthesize Speech](https://murf.ai/api/do
 
 By default (`MURF_MODEL_VERSION=auto`) the server:
 
-1. Tries the documented `GEN2` model.
-2. If Murf replies that the account needs another model (for example GEN3), retries with that model and keeps using it for the rest of the session.
+1. Uses `GEN3`. `GEN2` is used only when you ask for it (the model then sets `model_version: "GEN2"` on those items) or when `MURF_MODEL_VERSION=GEN2` forces it.
+2. If Murf replies that the account needs the other model, retries with that model and keeps using it for the rest of the session.
 
-The tool result reports which model was used. Set `MURF_MODEL_VERSION=GEN3` (or `GEN2`) in the server's `env` block to skip detection, or pass `model_version` per item. The Gen2 and Gen3 voice catalogs currently have the same voices. Falcon 2.1 voices are streaming-only and are not used by this server.
+The tool result reports which model was used, and says so when it had to switch.
+
+Each model has its own voice catalog, and a voice's locales and styles can differ between them. `recommend_or_search_voices` takes `model_version` to search the catalog the model will generate with, and `text_to_speech` checks every item against the catalog of the model that item uses (a speaker's voice is looked up in the model of its first item), so a voice or style a model doesn't have is rejected before any characters are spent. Falcon 2.1 voices are streaming-only and are not used by this server.
 
 ### Long text
 
-Murf accepts up to 3,000 characters per request, and long requests can hit the API's gateway timeout (504). So `text_to_speech` splits each content item into chunks of at most `MURF_MAX_CHARS_PER_REQUEST` characters, generates them in parallel (at most `MURF_MAX_CONCURRENCY` at a time) and joins the audio in the original order.
+Murf accepts up to 3,000 characters per request, and long requests can hit the API's gateway timeout (504). So `text_to_speech` splits each content item into chunks of at most `MURF_MAX_CHARS_PER_REQUEST` characters, generates them in parallel (at most `MURF_MAX_CONCURRENCY` at a time, 5 by default) and joins the audio in the original order. If Murf still answers 429 (for example because another app uses the same API key), the server lowers its limit to just below what was in flight (once per burst of refusals) and retries the refused requests (without using up their retries); after a run of successes it tries one more again. Server errors, timeouts and network errors are retried up to 4 times with growing waits.
+
+A script of several minutes can still take longer than an MCP client waits for a tool call (many clients give up after 60 seconds, and Claude after 140 seconds on calls relayed to your computer from another device). So `text_to_speech` waits at most `MURF_TOOL_WAIT_SECONDS` (45 by default). If the audio isn't ready by then, it answers "still generating" with a `job_id` and how many parts are done (finished results stay available for the last 20 generations), and the generation keeps running in the server; the model then calls `check_generation` with that `job_id` until the files are saved. A client that cancels a tool call stops only the wait, not the generation. Jobs live in the server process: if the server restarts (for example when you quit the client), a running generation stops and nothing is saved.
 
 Chunks break at the strongest boundary available, using delimiters only:
 
@@ -304,9 +311,12 @@ uv build
   Upgrade to the latest `murf-mcp`: it switches to GEN3 automatically. You can also set `"MURF_MODEL_VERSION": "GEN3"` in the server's `env` block.
 
 - **`Murf API error 504: Gateway Time-out`**
-  Murf's API timed out while generating. The server already splits long text and retries automatically. If it still happens, lower `MURF_MAX_CHARS_PER_REQUEST` (for example `500`) or `MURF_MAX_CONCURRENCY`.
+  Murf's API timed out while generating. The server already splits long text and retries automatically. If it still happens, lower `MURF_MAX_CHARS_PER_REQUEST` (for example `300`) or `MURF_MAX_CONCURRENCY`. Each request's timing is in the MCP server log (in Claude Desktop: `~/Library/Logs/Claude/mcp-server-Murf.log`).
 
-- **`Murf API error 429`**: too many requests at once for your Murf plan. The server waits and retries; if it keeps happening, lower `MURF_MAX_CONCURRENCY`.
+- **`Device ... did not respond within 140s`, or a tool call that never returns**
+  The client stopped waiting for `text_to_speech`. Since this version the tool answers within `MURF_TOOL_WAIT_SECONDS` (45s) with a `job_id`, and `check_generation` collects the audio when it's done. If you still see this, lower `MURF_TOOL_WAIT_SECONDS`.
+
+- **`Murf API error 429`**: too many requests at once for your Murf plan. The server lowers its own limit and retries, so this only shows up when Murf refuses even one request at a time, usually because another app is using the same API key. Try again shortly.
 
 - **Deleted something by mistake?** It's in the `trash` folder inside `murf-mcp-outputs`. Move it back.
 

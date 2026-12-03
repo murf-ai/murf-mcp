@@ -12,10 +12,12 @@ error explains what went wrong.
 
 import asyncio
 import json
+import logging
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, TypeVar
 
 import httpx
 from murf.core.api_error import ApiError
@@ -39,6 +41,9 @@ from murf_mcp.text_split import PAUSE_TAG, has_speech, split_text
 # and skip the local gain for those clips.
 DB_PER_VOLUME_STEP = 12 / 50
 
+log = logging.getLogger(__name__)
+T = TypeVar("T")
+
 _REQUEST_ERRORS = (httpx.HTTPError, RetryError, ApiError, MurfAPIError)
 
 
@@ -52,6 +57,20 @@ class Chunk:
 
     plan: TurnPlan
     text: str
+
+
+@dataclass
+class Progress:
+    """How far a running generation has got, for "still generating" replies."""
+
+    stage: str = "checking the request"
+    parts_done: int = 0
+    parts_total: int = 0
+
+    def describe(self) -> str:
+        if self.stage == "synthesizing":
+            return f"{self.parts_done} of {self.parts_total} parts synthesized"
+        return self.stage
 
 
 @dataclass
@@ -133,19 +152,33 @@ def _rejected_request(error: BaseException) -> bool:
 
 
 async def synthesize_all(
-    service: MurfService, chunks: Sequence[Chunk], output: OutputSettings, notes: Set[str]
+    service: MurfService,
+    chunks: Sequence[Chunk],
+    output: OutputSettings,
+    notes: Set[str],
+    progress: Optional[Progress] = None,
 ) -> List[Synthesis]:
     """Synthesize every chunk concurrently; the first lasting failure cancels the rest."""
+    progress = progress or Progress()
+
+    async def counted(request: Awaitable[Synthesis]) -> Synthesis:
+        synthesis = await request
+        progress.parts_done += 1
+        return synthesis
+
     try:
         return await gather_or_cancel(
             [
-                service.synthesize(
-                    generate_params(chunk, output.sample_rate),
-                    preferred_model=chunk.plan.turn.model_version,
-                    zero_retention=output.zero_retention,
-                    notes=notes,
+                counted(
+                    service.synthesize(
+                        generate_params(chunk, output.sample_rate),
+                        preferred_model=chunk.plan.turn.model_version,
+                        zero_retention=output.zero_retention,
+                        notes=notes,
+                        label=_chunk_label(chunk, index, len(chunks)),
+                    )
                 )
-                for chunk in chunks
+                for index, chunk in enumerate(chunks)
             ]
         )
     except _REQUEST_ERRORS as e:
@@ -157,6 +190,11 @@ async def synthesize_all(
                 "generating without it."
             )
         raise GenerationError(f"Generation failed; nothing was saved. {message}") from e
+
+
+def _chunk_label(chunk: Chunk, index: int, total: int) -> str:
+    """Which request this is, for the logs (character count only, not the text)."""
+    return f"chunk {index + 1}/{total} (turn {chunk.plan.position + 1}, {len(chunk.text)} chars)"
 
 
 async def fetch_all(service: MurfService, syntheses: Sequence[Synthesis]) -> List[bytes]:
@@ -237,28 +275,53 @@ async def generate(
     content: Sequence[Turn],
     project: Optional[str],
     output: OutputSettings,
+    progress: Optional[Progress] = None,
 ) -> GenerationResult:
     """
-    Run the whole pipeline. Raises StorageError, RequestError, MurfAPIError or
+    Run the whole pipeline, updating `progress` as it goes. Raises StorageError, RequestError, MurfAPIError or
     GenerationError (all with messages meant for the model); nothing is saved then.
     """
     # 1. Validate everything before spending any Murf characters.
     project_folder = storage.validate_project(project)
-    voices = await service.get_voices()
-    resolved, plans = plan_request(speakers, content, voices, output.zero_retention)
+    default_model = service.model_for(None)
+    turn_models = [service.model_for(t.model_version, output.zero_retention) for t in content]
+    models = sorted(set(turn_models) | {default_model})
+    voice_lists = await asyncio.gather(*(service.get_voices(model) for model in models))
+    catalogs = dict(zip(models, voice_lists))
+    resolved, plans = plan_request(
+        speakers, content, catalogs[default_model], output.zero_retention, turn_models, catalogs
+    )
     used = [resolved[i] for i in sorted(resolved) if any(p.speaker is resolved[i] for p in plans)]
     chunks = [chunk for plan in plans for chunk in split_turn(plan)]
+    progress = progress or Progress()
+    progress.stage, progress.parts_total = "synthesizing", len(chunks)
 
     # 2-3. Synthesize and fetch every clip.
+    log.info(
+        "text_to_speech: %d turn(s), %d chunk(s), %d chars, up to %d requests at once",
+        len(plans), len(chunks), sum(len(c.text) for c in chunks), service.limit.limit,
+    )
     notes: Set[str] = set()
-    syntheses = await synthesize_all(service, chunks, output, notes)
+    started = time.monotonic()
+    try:
+        syntheses = await synthesize_all(service, chunks, output, notes, progress)
+    except GenerationError:
+        log.info("text_to_speech: synthesis failed after %.1fs", time.monotonic() - started)
+        raise
+    synthesized = time.monotonic()
+    progress.stage = "downloading the audio"
     payloads = await fetch_all(service, syntheses)
+    log.info(
+        "text_to_speech: synthesis %.1fs, download %.1fs",
+        synthesized - started, time.monotonic() - synthesized,
+    )
 
     # 4-5. Build the files outside the output folder, then move them in at once.
+    progress.stage = "mixing and saving the audio"
     name = _first_text(content)
     with tempfile.TemporaryDirectory(prefix="murf-mcp-") as staging_dir:
         try:
-            staged = await asyncio.to_thread(
+            staged = await _in_thread_to_completion(
                 render, plans, chunks, syntheses, payloads, used, output, name, Path(staging_dir)
             )
         except Exception as e:
@@ -267,7 +330,7 @@ async def generate(
                 f"Generated the audio but could not mix or encode it; nothing was saved. {reason}"
             ) from e
         try:
-            project_folder, folder = await asyncio.to_thread(
+            project_folder, folder = await _in_thread_to_completion(
                 storage.commit_generation, project_folder, name, staged.files
             )
         except OSError as e:
@@ -292,6 +355,25 @@ async def generate(
         remaining_characters=min(remaining) if remaining else None,
         notes=sorted(notes | set(staged.notes) | {s.warning for s in syntheses if s.warning}),
     )
+
+
+async def _in_thread_to_completion(function: Callable[..., T], *args: Any) -> T:
+    """
+    Run `function` in a worker thread. If this task is cancelled meanwhile (server
+    shutdown), wait for the thread to finish before re-raising: a thread can't be
+    stopped, and it must not be left writing files while the staging folder is removed
+    (commit_generation would then leave a half-filled folder in the project).
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                pass
+        raise
 
 
 # ----------------------------------------------------------------------------- summary

@@ -47,7 +47,7 @@ async def test_generates_audio_manifest_and_summary(service, fake_murf, output_r
 
     manifest = json.loads(result.manifest_path.read_text())
     assert manifest["audio_file"] == result.audio_path.name
-    assert manifest["models"] == ["GEN2"] and manifest["word_timing"] == "estimated"
+    assert manifest["models"] == ["GEN3"] and manifest["word_timing"] == "estimated"
     first, second = manifest["turns"]
     assert first["start_ms"] == 0 and first["end_ms"] == second["start_ms"] == 400
     assert second["end_ms"] == 800
@@ -184,7 +184,8 @@ async def test_zero_retention_rejection_is_explained(service, fake_murf, output_
 
 async def test_model_switch_is_reported(service, fake_murf, output_root):
     fake_murf.gen2_available = False
-    result = await generate(service, SPEAKERS, CONVERSATION, None, WAV)
+    conversation = [turn.model_copy(update={"model_version": "GEN2"}) for turn in CONVERSATION]
+    result = await generate(service, SPEAKERS, conversation, None, WAV)
     assert result.models == ["GEN3"]
     assert "GEN2 is not available for this Murf account, so GEN3 was used." in summarize(result)
 
@@ -249,3 +250,58 @@ async def test_sample_rate_murf_returns_is_reported(service, fake_murf, output_r
     assert manifest["output"]["sample_rate"] == 24000
     text = summarize(result)
     assert "24000 Hz" in text and "instead of the requested 48000 Hz" in text
+
+
+async def test_generation_logs_request_summary_and_timings(service, fake_murf, output_root, staging_dir, caplog):
+    caplog.set_level("INFO", logger="murf_mcp")
+    await generate(service, SPEAKERS, CONVERSATION, None, WAV)
+    lines = [r.getMessage() for r in caplog.records if r.name.startswith("murf_mcp")]
+    assert lines[0] == "text_to_speech: 2 turn(s), 2 chunk(s), 65 chars, up to 5 requests at once"
+    assert any(line.startswith("Murf chunk 2/2 (turn 2, 32 chars): GEN3 try 1 ok in") for line in lines)
+    assert lines[-1].startswith("text_to_speech: synthesis ")
+
+
+async def test_failed_generation_logs_how_long_it_took(service, fake_murf, output_root, staging_dir, caplog):
+    caplog.set_level("INFO", logger="murf_mcp")
+    fake_murf.on_generate = lambda body, n: httpx.Response(504, text="Gateway Time-out")
+    with pytest.raises(GenerationError):
+        await generate(service, SPEAKERS, CONVERSATION, None, WAV)
+    lines = [r.getMessage() for r in caplog.records if r.name.startswith("murf_mcp")]
+    assert any("failed after" in line and line.endswith("HTTP 504") for line in lines)
+    assert lines[-1].startswith("text_to_speech: synthesis failed after ")
+
+
+async def test_cancelled_save_waits_for_the_thread_before_cleanup():
+    import threading
+
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_save():
+        started.set()
+        release.wait(5)
+        finished.set()
+        return "saved"
+
+    task = asyncio.create_task(pipeline._in_thread_to_completion(slow_save))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()  # still waiting for the thread, not abandoning it
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()
+
+
+async def test_each_models_catalog_is_loaded_for_validation(service, fake_murf, output_root):
+    from murf_fakes import make_voice
+
+    fake_murf.voices_by_model["gen2"] = [make_voice("en-US-ken", "Male", {"en-US": ["Conversational"]})]
+    turns = [Turn(text="Hello.", speaker_index=0, style="Narration", model_version="GEN2")]
+    with pytest.raises(RequestError, match="style 'Narration' is not available"):
+        await generate(service, [Speaker(voice_id="en-US-ken")], turns, None, WAV)
+    assert fake_murf.requests == []  # rejected before any characters were spent
+    assert set(fake_murf.voice_requests) == {"gen2", "gen3"}
+    # The same style is fine on GEN3, where ken has it.
+    ok = [Turn(text="Hello.", speaker_index=0, style="Narration")]
+    assert (await generate(service, [Speaker(voice_id="en-US-ken")], ok, None, WAV)).audio_path.exists()

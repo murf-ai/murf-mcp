@@ -25,9 +25,9 @@ def test_configured_model(monkeypatch):
 
 def test_model_selection_order(monkeypatch):
     service = MurfService("k")
-    assert service.current_model() == "GEN2"  # documented default
-    service.learned_model = "GEN3"
-    assert service.current_model() == "GEN3"  # learned from the API
+    assert service.current_model() == "GEN3"  # default
+    service.learned_model = "GEN2"
+    assert service.current_model() == "GEN2"  # learned from the API
     monkeypatch.setenv("MURF_MODEL_VERSION", "GEN2")
     assert service.current_model() == "GEN2"  # forced by configuration
 
@@ -39,7 +39,9 @@ def test_http_request_logs_are_quiet():
 
 async def test_tool_annotations_and_descriptions():
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    assert set(tools) == {"text_to_speech", "recommend_or_search_voices", "read_files", "manage_files"}
+    assert set(tools) == {
+        "text_to_speech", "check_generation", "recommend_or_search_voices", "read_files", "manage_files"
+    }
 
     hints = {
         name: (t.annotations.read_only_hint, t.annotations.destructive_hint, t.annotations.open_world_hint)
@@ -49,6 +51,8 @@ async def test_tool_annotations_and_descriptions():
     assert hints["manage_files"] == (False, True, False)
     assert hints["recommend_or_search_voices"][0] is True and hints["recommend_or_search_voices"][2] is True
     assert hints["text_to_speech"] == (False, False, True)
+    assert hints["check_generation"] == (True, False, False)
+    assert "check_generation" in tools["text_to_speech"].description  # long scripts
 
     home = str(Path.home())
     for tool in tools.values():
@@ -91,3 +95,20 @@ async def test_missing_api_key_is_a_tool_error(monkeypatch):
     monkeypatch.setattr(server, "murf", MurfService())
     with pytest.raises(ToolError, match="MURF_API_KEY is not set"):
         await server.recommend_or_search_voices(speakers=[server.VoiceQuery(query="female")])
+
+
+def test_default_concurrency_matches_murf_gen3_plan_limit(monkeypatch):
+    # Murf's Free and Pay-as-you-go plans allow 5 concurrent Gen3 (Synthesize) requests.
+    monkeypatch.delenv("MURF_MAX_CONCURRENCY", raising=False)
+    assert config.int_env("MURF_MAX_CONCURRENCY", 5, 1, 50) == 5
+    assert config.MAX_CONCURRENT_REQUESTS == 5
+    assert MurfService("k").limit.limit == 5
+    monkeypatch.setenv("MURF_MAX_CONCURRENCY", "20")  # Enterprise accounts can raise it
+    assert config.int_env("MURF_MAX_CONCURRENCY", 5, 1, 50) == 20
+
+
+def test_defaults_keep_requests_and_tool_calls_short(monkeypatch):
+    # Murf's gateway answers 504 after ~28s; long Gen3 requests often take that long.
+    assert config.MAX_CHARS_PER_CHUNK == 400
+    # Clients give up on tool calls (often after 60s; 140s for calls relayed from another device).
+    assert config.TOOL_WAIT_SECONDS == 45

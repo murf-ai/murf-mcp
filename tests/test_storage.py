@@ -352,3 +352,46 @@ def test_commit_failure_keeps_existing_project(output_root, tmp_path):
 def test_slugify_keeps_non_latin_letters():
     assert storage.slugify("नमस्ते दुनिया, hello!") == "नमस्ते-दुनिया-hello"
     assert storage.slugify("!!!") == "untitled"
+
+
+def test_new_project_taken_meanwhile_is_not_shared(output_root, tmp_path, monkeypatch):
+    # Another generation creates the same project folder between the name check and mkdir.
+    real_unique = storage._unique
+    calls = []
+
+    def racing_unique(path):
+        candidate = real_unique(path)
+        if not calls:
+            candidate.mkdir(parents=True)  # the other generation wins the name
+        calls.append(candidate)
+        return candidate
+
+    monkeypatch.setattr(storage, "_unique", racing_unique)
+    project, _ = storage.commit_generation(None, "Same words", _staged(tmp_path, "a.mp3"))
+    assert project != calls[0] and project.name == calls[0].name + "-2"
+    assert list(calls[0].iterdir()) == []  # the other generation's folder is untouched
+
+
+@pytest.mark.parametrize("target", ["run.bat", "x.command", "x.sh", "x.mp3", "noext"])
+def test_move_cannot_turn_text_into_another_file_type(root, target):
+    (root / "a.txt").write_text("echo hi")
+    with pytest.raises(StorageError, match="would change its file type"):
+        manage_action("move", f"{root}/a.txt", destination=f"{root}/{target}")
+    assert (root / "a.txt").exists() and not (root / target).exists()
+
+
+def test_move_keeps_audio_as_audio_but_allows_text_to_text(root):
+    (root / "a.mp3").write_bytes(b"ID3")
+    for target in ("a.txt", "a.wav", "a.bat"):
+        with pytest.raises(StorageError, match=r"Keep the same extension \(\.mp3\)"):
+            manage_action("move", f"{root}/a.mp3", destination=f"{root}/{target}")
+    manage_action("move", f"{root}/a.mp3", destination=f"{root}/renamed.MP3")  # case only
+    (root / "notes.txt").write_text("n")
+    manage_action("move", f"{root}/notes.txt", destination=f"{root}/notes.md")
+    assert (root / "renamed.MP3").exists() and (root / "notes.md").exists()
+
+
+def test_folders_can_still_be_renamed(root):
+    (root / "take.1").mkdir()
+    manage_action("move", f"{root}/take.1", destination=f"{root}/final")
+    assert (root / "final").is_dir()

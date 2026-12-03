@@ -6,6 +6,7 @@ from murf.core.api_error import ApiError
 
 from murf_mcp.murf_api import (
     ORIGIN,
+    AdaptiveLimit,
     MurfAPIError,
     MurfService,
     describe_error,
@@ -38,7 +39,7 @@ def test_html_gateway_page_is_reduced_to_its_title():
 @pytest.mark.parametrize(
     "status, hint",
     [(401, "MURF_API_KEY is invalid"), (403, "MURF_API_KEY is invalid"), (402, "character quota"),
-     (429, "MURF_MAX_CONCURRENCY"), (500, "busy")],
+     (429, "same API key"), (500, "busy")],
 )
 def test_status_hints(status, hint):
     message = describe_error(status_error(status, json={"errorMessage": "Nope."}))
@@ -151,8 +152,20 @@ async def test_server_errors_are_retried_then_reported(fake_murf, service):
     assert "Gateway Time-out" in describe_error(info.value)
 
 
+async def test_gen3_is_the_default_model(fake_murf, service):
+    result = await service.synthesize(PARAMS)
+    assert result.model == "GEN3" and fake_murf.requests[0]["modelVersion"] == "GEN3"
+
+
+async def test_gen2_only_when_asked(fake_murf, service):
+    await service.synthesize(PARAMS, preferred_model="GEN2")
+    await service.synthesize(PARAMS)
+    assert [r["modelVersion"] for r in fake_murf.requests] == ["GEN2", "GEN3"]
+
+
 async def test_model_switch_is_learned_and_not_counted_as_attempt(fake_murf, service):
     fake_murf.gen2_available = False
+    service.learned_model = "GEN2"  # e.g. learned earlier; this account only has GEN3
     notes = set()
     result = await service.synthesize(PARAMS, notes=notes)
     assert result.model == "GEN3"
@@ -170,7 +183,7 @@ async def test_model_switch_happens_once(fake_murf, service):
         400, json={"errorMessage": "Please set modelVersion to GEN2."}
     )
     with pytest.raises(httpx.HTTPStatusError):
-        await service.synthesize(PARAMS)
+        await service.synthesize(PARAMS, preferred_model="GEN2")
     assert [r["modelVersion"] for r in fake_murf.requests] == ["GEN2", "GEN9"]
 
 
@@ -222,11 +235,11 @@ async def test_concurrency_limit(fake_murf):
 
 async def test_voice_catalog_is_cached_and_shared(fake_murf, service):
     first, second = await asyncio.gather(service.get_voices(), service.get_voices())
-    assert first is second and fake_murf.voice_requests == ["gen2"]
+    assert first is second and fake_murf.voice_requests == ["gen3"]
     await service.get_voices()
-    assert fake_murf.voice_requests == ["gen2"]
-    await service.get_voices("GEN3")
-    assert fake_murf.voice_requests == ["gen2", "gen3"]
+    assert fake_murf.voice_requests == ["gen3"]
+    await service.get_voices("GEN2")
+    assert fake_murf.voice_requests == ["gen3", "gen2"]
 
 
 async def test_prefetch_loads_every_model(fake_murf, service):
@@ -261,3 +274,137 @@ async def test_fetch_audio_rejects_bad_base64(service):
 
     with pytest.raises(MurfAPIError, match="could not be decoded"):
         await service.fetch_audio([Synthesis("GEN3", None, "not base64!!")])
+
+
+async def test_each_attempt_is_logged_with_its_timing(fake_murf, service, caplog):
+    caplog.set_level("INFO", logger="murf_mcp")
+    fake_murf.on_generate = lambda body, n: httpx.Response(504, text="Gateway Time-out") if n == 1 else None
+    await service.synthesize(PARAMS, label="chunk 1/1")
+    lines = [r.getMessage() for r in caplog.records if r.name == "murf_mcp.murf_api"]
+    assert len(lines) == 2
+    assert lines[0].startswith("Murf chunk 1/1: GEN3 try 1 failed after") and lines[0].endswith("HTTP 504")
+    assert lines[1].startswith("Murf chunk 1/1: GEN3 try 2 ok in")
+    assert "Hello" not in " ".join(lines)  # no spoken text in the logs
+
+
+def plan_cap(fake_murf, allowed, delay=0.01):
+    """Make the fake Murf refuse (429) requests beyond `allowed` in flight; returns stats."""
+    stats = {"in_flight": 0, "peak": 0, "refused": 0}
+
+    async def on_generate(body, n):
+        if stats["in_flight"] >= allowed:
+            stats["refused"] += 1
+            return httpx.Response(429, json={"error": "concurrency_limit_exceeded"})
+        stats["in_flight"] += 1
+        stats["peak"] = max(stats["peak"], stats["in_flight"])
+        try:
+            await asyncio.sleep(delay)
+        finally:
+            stats["in_flight"] -= 1
+        return None
+
+    fake_murf.on_generate = on_generate
+    return stats
+
+
+async def test_limit_settles_at_what_the_plan_allows(fake_murf):
+    service = MurfService("k", transport=fake_murf.transport, policy=FAST_RETRIES, max_concurrency=8)
+    stats = plan_cap(fake_murf, allowed=5)
+    results = await asyncio.gather(*[service.synthesize(PARAMS) for _ in range(16)])
+    assert len(results) == 16  # nothing failed, although FAST_RETRIES allows only 3 attempts
+    # Lowered to below what was in flight at each 429, so it lands exactly on 5.
+    assert service.limit.limit == 5 and 1 <= stats["refused"] <= 3 and stats["peak"] == 5
+    assert service.limit.active == 0
+    await service.aclose()
+
+
+async def test_never_more_than_the_maximum_in_flight(fake_murf):
+    service = MurfService("k", transport=fake_murf.transport, policy=FAST_RETRIES, max_concurrency=8)
+    stats = plan_cap(fake_murf, allowed=100)
+    await asyncio.gather(*[service.synthesize(PARAMS) for _ in range(20)])
+    assert stats["peak"] == 8 and stats["refused"] == 0 and service.limit.limit == 8
+    await service.aclose()
+
+
+async def test_limit_recovers_after_a_run_of_successes():
+    limit = AdaptiveLimit(8)
+    for _ in range(3):
+        await limit.acquire()
+    assert limit.throttled() and limit.limit == 2  # below the 3 that were in flight
+    for _ in range(3):
+        limit.release()
+    for _ in range(AdaptiveLimit.GROW_AFTER):
+        limit.succeeded()
+    assert limit.limit == 3
+
+
+async def test_limit_one_and_still_refused_is_a_real_failure(fake_murf):
+    service = MurfService("k", transport=fake_murf.transport, policy=FAST_RETRIES, max_concurrency=1)
+    fake_murf.on_generate = lambda body, n: httpx.Response(429, json={"error": "concurrency_limit_exceeded"})
+    with pytest.raises(RetryError):
+        await service.synthesize(PARAMS)
+    assert len(fake_murf.requests) == FAST_RETRIES.max_attempts and service.limit.active == 0
+    await service.aclose()
+
+
+async def test_cancelled_requests_free_their_slots(fake_murf):
+    service = MurfService("k", transport=fake_murf.transport, policy=FAST_RETRIES, max_concurrency=8)
+
+    async def on_generate(body, n):
+        if body["text"] == "fail":
+            return httpx.Response(402, json={"errorMessage": "Quota"})
+        await asyncio.sleep(1)
+        return None
+
+    fake_murf.on_generate = on_generate
+    requests = [service.synthesize({**PARAMS, "text": "fail" if i == 5 else "ok"}) for i in range(12)]
+    with pytest.raises(httpx.HTTPStatusError):
+        await gather_or_cancel(requests)
+    assert service.limit.active == 0 and service.limit._waiters == []
+    await service.aclose()
+
+
+async def test_a_burst_of_429s_lowers_the_limit_once(fake_murf):
+    # Murf refuses every request in flight at once (e.g. another app briefly used the key).
+    service = MurfService("k", transport=fake_murf.transport, policy=FAST_RETRIES, max_concurrency=5)
+    gate = asyncio.Event()
+
+    async def on_generate(body, n):
+        if n <= 5:
+            await gate.wait()
+            return httpx.Response(429, json={"error": "concurrency_limit_exceeded"})
+        return None
+
+    fake_murf.on_generate = on_generate
+    requests = [asyncio.create_task(service.synthesize(PARAMS)) for _ in range(5)]
+    while len(fake_murf.requests) < 5:
+        await asyncio.sleep(0.001)
+    gate.set()
+    assert len(await asyncio.gather(*requests)) == 5  # all retried and succeeded
+    assert service.limit.limit == 4  # not 1
+    await service.aclose()
+
+
+async def test_stale_429_does_not_lower_the_limit_again():
+    limit = AdaptiveLimit(5)
+    epochs = [await limit.acquire() for _ in range(5)]
+    assert limit.throttled(epochs[0]) and limit.limit == 4
+    assert limit.throttled(epochs[1]) and limit.limit == 4  # same burst: retried, not lowered
+    for _ in range(5):
+        limit.release()
+    fresh = await limit.acquire()
+    assert limit.throttled(fresh) and limit.limit == 1  # a new 429 is new information
+
+
+async def test_cancelled_waiter_leaves_the_limit_consistent():
+    limit = AdaptiveLimit(1)
+    await limit.acquire()
+    waiting = asyncio.create_task(limit.acquire())
+    await asyncio.sleep(0)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert limit.active == 1 and limit._waiters == []
+    limit.release()
+    await asyncio.wait_for(limit.acquire(), 1)  # the slot is still usable
+    assert limit.active == 1
