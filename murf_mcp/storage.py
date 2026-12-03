@@ -92,7 +92,8 @@ def resolve(path: Optional[str]) -> Path:
         # Check names before resolving: Windows reads "a:b.txt" as a data stream, and
         # resolve() can turn it into a path outside the root with a misleading error.
         for part in candidate.parts[1:]:
-            _check_name(part)
+            if part not in (".", ".."):  # navigation, not names; resolve() handles them
+                _check_name(part)
     resolved = candidate.resolve()
     if resolved != OUTPUT_ROOT and OUTPUT_ROOT not in resolved.parents:
         raise StorageError(
