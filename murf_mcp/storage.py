@@ -26,10 +26,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from murf_mcp.output_root import find_output_root, remember_output_root, settings_file
-from murf_mcp.utils import MurfError, open_audio
+from murf_mcp.utils import AUDIO_EXTENSIONS, MurfError, open_audio
 
 TRASH_FOLDER_NAME = "trash"
-AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".flac", ".ogg"})
 TEXT_EXTENSIONS = frozenset({".json", ".txt", ".md", ".srt", ".vtt", ".csv"})
 MAX_READ_BYTES = 256 * 1024
 MAX_LIST_ENTRIES = 300

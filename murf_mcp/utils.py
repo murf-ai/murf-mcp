@@ -22,19 +22,31 @@ class AudioPlayerError(MurfError):
     pass
 
 
+# The only files play opens: os.startfile on Windows would run a .bat or .exe.
+AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".flac", ".ogg"})
+
+
 def open_audio(file_path: str) -> None:
     """Open an audio file with the system's default audio player."""
-    if not file_path or not os.path.isfile(file_path):
+    if not file_path:
+        raise FileMissingError("File not found: no path given.")
+    # Absolute, so a name starting with "-" can't be read as an option of the player.
+    file_path = os.path.abspath(file_path)
+    if not os.path.isfile(file_path):
         raise FileMissingError(f"File not found: {file_path}")
+    if os.path.splitext(file_path)[1].lower() not in AUDIO_EXTENSIONS:
+        raise MurfError(f"Only audio files can be played ({', '.join(sorted(AUDIO_EXTENSIONS))}).")
 
     system = platform.system()
     if system == "Windows":
         os.startfile(file_path)  # type: ignore[attr-defined]
         return
 
+    # An argument list, never a shell command: quotes or "$(...)" in a file name are
+    # passed to the player as-is and can't run anything.
     command = "open" if system == "Darwin" else "xdg-open"
     try:
-        result = subprocess.run([command, file_path], capture_output=True)
+        result = subprocess.run([command, file_path], capture_output=True, check=False)
     except FileNotFoundError as e:
         raise AudioPlayerError(f"'{command}' not found on this system.") from e
     if result.returncode != 0:
