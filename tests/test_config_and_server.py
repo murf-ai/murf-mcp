@@ -68,10 +68,11 @@ async def test_tool_annotations_and_descriptions():
 
 
 def test_file_tools_turn_storage_errors_into_tool_errors(output_root):
+    outside = str(output_root.parent / "outside.txt")  # absolute on every OS, unlike /etc/hosts
     with pytest.raises(ToolError, match="Permission denied"):
-        server.read_files("read", "/etc/hosts")
+        server.read_files("read", outside)
     with pytest.raises(ToolError, match="Permission denied"):
-        server.manage_files("delete", "/etc/hosts")
+        server.manage_files("delete", outside)
     with pytest.raises(ToolError, match="not a manifest.json"):
         server.manage_files("subtitles", f"{output_root}/x.txt")
     assert "(empty)" in server.read_files("list")

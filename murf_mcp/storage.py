@@ -356,7 +356,8 @@ def move(source: Path, destination: Path, overwrite: bool) -> str:
         raise StorageError(f"{source} does not exist.")
     if destination.is_dir():  # like `mv`: moving into an existing folder
         destination = destination / source.name
-    if destination == source:
+    # Compare strings: WindowsPath equality ignores case, which would skip case-only renames.
+    if str(destination) == str(source):
         return f"{source} is already there."
     if source.is_dir() and source in destination.parents:
         raise StorageError("A folder cannot be moved into itself.")
