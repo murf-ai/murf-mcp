@@ -27,7 +27,7 @@ from murf_mcp.audio import AudioError, Clip, export, mix
 from murf_mcp.manifest import ESTIMATED_TIMING_NOTE, build_manifest, subtitle_files
 from murf_mcp.model import OutputSettings, Speaker, Turn
 from murf_mcp.murf_api import MurfAPIError, MurfService, Synthesis, describe_error, gather_or_cancel
-from murf_mcp.planning import ResolvedSpeaker, TurnPlan, plan_request
+from murf_mcp.planning import ResolvedSpeaker, TurnPlan, check_length, plan_request
 from murf_mcp.retry import RetryError
 from murf_mcp.text_split import PAUSE_TAG, has_speech, split_text
 
@@ -282,6 +282,7 @@ async def generate(
     GenerationError (all with messages meant for the model); nothing is saved then.
     """
     # 1. Validate everything before spending any Murf characters.
+    check_length(content)
     project_folder = storage.validate_project(project)
     default_model = service.model_for(None)
     turn_models = [service.model_for(t.model_version, output.zero_retention) for t in content]

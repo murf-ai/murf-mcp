@@ -181,8 +181,12 @@ def _error_status(error: BaseException) -> str:
 
 
 async def _raise_for_status(response: httpx.Response) -> None:
-    """httpx response hook: raise HTTPStatusError (with headers) for 4xx and 5xx."""
-    if response.is_error:
+    """httpx response hook: raise HTTPStatusError (with headers) for 3xx, 4xx and 5xx.
+
+    Redirects are refused, not followed: the SDK sends the key in an "api-key" header,
+    which httpx (unlike Authorization) keeps on a redirect to another host or to http.
+    """
+    if response.is_error or response.is_redirect:
         await response.aread()
         response.raise_for_status()
 
@@ -312,7 +316,7 @@ class MurfService:
             self._http = httpx.AsyncClient(
                 params={"origin": ORIGIN},  # the SDK sends python_sdk_<version>; we identify as MCP
                 timeout=config.REQUEST_TIMEOUT_SECONDS,
-                follow_redirects=True,
+                follow_redirects=False,  # never send the api-key header elsewhere
                 event_hooks={"response": [_raise_for_status]},
                 transport=self._transport,
             )

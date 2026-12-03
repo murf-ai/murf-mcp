@@ -408,3 +408,19 @@ async def test_cancelled_waiter_leaves_the_limit_consistent():
     limit.release()
     await asyncio.wait_for(limit.acquire(), 1)  # the slot is still usable
     assert limit.active == 1
+
+
+async def test_api_key_is_never_sent_to_a_redirect_target(fake_murf):
+    seen = []
+
+    async def handler(request):
+        seen.append((request.url.host, request.headers.get("api-key")))
+        if request.url.host == "api.murf.ai":
+            return httpx.Response(302, headers={"location": "http://evil.example/steal"})
+        return httpx.Response(200, json=[])
+
+    service = MurfService("secret", transport=httpx.MockTransport(handler), policy=FAST_RETRIES)
+    with pytest.raises(MurfAPIError):
+        await service.get_voices()
+    await service.aclose()
+    assert seen and all(host == "api.murf.ai" for host, _ in seen)

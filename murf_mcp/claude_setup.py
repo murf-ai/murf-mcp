@@ -10,10 +10,11 @@ import getpass
 import json
 import os
 import platform
-import shutil
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
+
+from murf_mcp.setup_docs_mcp.fileio import find_executable
 
 
 class InstallationError(Exception):
@@ -22,7 +23,7 @@ class InstallationError(Exception):
 
 def get_uvx_path() -> str:
     """Full path to uvx, so Claude Desktop finds it without the shell's PATH."""
-    path = shutil.which("uvx")
+    path = find_executable("uvx")
     if path:
         return path
     print("Warning: uvx not found in PATH, defaulting to 'uvx'. Install uv: https://docs.astral.sh/uv/")
@@ -52,11 +53,19 @@ def _write_config(config_path: Path, text: str, original: Optional[bytes]) -> No
     """
     Write the config atomically. If anything goes wrong, put back exactly what the user
     had (kept in memory), or remove the file if it didn't exist before.
+
+    The file holds the API key, so it is owner-only (0600) whatever it was before, and
+    a symlinked config (dotfiles) is updated where it points instead of being replaced.
     """
+    if config_path.is_symlink():
+        config_path = config_path.resolve()
     temp = config_path.with_name(f".{config_path.name}.{os.getpid()}.tmp")
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        temp.write_text(text, encoding="utf-8")
+        temp.unlink(missing_ok=True)  # a leftover could have looser permissions
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
         os.replace(temp, config_path)
     except BaseException:
         try:

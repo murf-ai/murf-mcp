@@ -44,8 +44,11 @@ def _ends_sentence(masked: str, match: "re.Match") -> bool:
     token = word.group(1).replace(".", "").lower()
     return not (token in _ABBREVIATIONS or (len(token) == 1 and token.isalpha()))
 
+# The lookbehind only lets a match start at the first mark of a run, and the possessive
+# quantifiers never give characters back. Without them a long run like "....x" is
+# rescanned from every position (quadratic: ~30s for 40k characters, blocking the server).
 _SENTENCE_END = re.compile(
-    rf"[.!?…]+[{_CLOSERS}]*(?=\s|$)\s*"
+    rf"(?<![.!?…])[.!?…]++[{_CLOSERS}]*+(?=\s|$)\s*"
     rf"|[।॥。！？؟۔]+[{_CLOSERS}]*\s*"
 )
 

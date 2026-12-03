@@ -173,3 +173,16 @@ def test_speakers_resolve_in_their_turns_model(voices):
         catalogs={"GEN3": voices, "GEN2": gen2},
     )
     assert resolved[0].voice_id == "en-US-oldtimer" and len(plans) == 1
+
+
+def test_requests_longer_than_the_audio_cap_are_refused(monkeypatch):
+    from murf_mcp import config
+    from murf_mcp.planning import check_length, estimate_minutes
+
+    monkeypatch.setattr(config, "MAX_AUDIO_MINUTES", 30)
+    fits = [Turn(text="word " * 5_000, speaker_index=0)]  # 25k chars, ~25 min
+    check_length(fits)
+    too_long = fits + [Turn(text="more " * 2_000, speaker_index=0)]  # +10 min
+    with pytest.raises(RequestError, match="at most 30 minutes"):
+        check_length(too_long)
+    assert estimate_minutes([Turn(text="hi [pause 5s]", speaker_index=0, audio_duration=120)]) == 2

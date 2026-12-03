@@ -38,6 +38,11 @@ MAX_CHARS_PER_CHUNK = int_env("MURF_MAX_CHARS_PER_REQUEST", 400, 100, MAX_CHARS_
 # after a run of successes (see AdaptiveLimit in murf_api.py).
 MAX_CONCURRENT_REQUESTS = int_env("MURF_MAX_CONCURRENCY", 5, 1, 50)
 
+# Longest audio one text_to_speech call may produce, in minutes (estimated from the
+# text before anything is sent to Murf). Stops a runaway or injected request from
+# spending a large part of the account's characters at once.
+MAX_AUDIO_MINUTES = int_env("MURF_MAX_AUDIO_MINUTES", 30, 1, 240)
+
 # Seconds before a single Murf API call (or clip download) times out.
 REQUEST_TIMEOUT_SECONDS = 120.0
 

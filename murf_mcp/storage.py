@@ -72,8 +72,22 @@ def ensure_root() -> Path:
     return OUTPUT_ROOT
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    """
+    True when a and b are the same entry. Path equality is case-sensitive on macOS, but
+    the disk usually is not (Proj and proj are one folder), so existing entries are
+    compared by identity too. A couple of stat calls; no noticeable cost.
+    """
+    return a == b or _same_file(a, b)
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    """True when path is strictly inside folder, whatever casing either was typed in."""
+    return any(_same_path(parent, folder) for parent in path.parents)
+
+
 def _in_trash(path: Path) -> bool:
-    return trash_dir() in path.parents
+    return _is_inside(path, trash_dir())
 
 
 def resolve(path: Optional[str]) -> Path:
@@ -109,9 +123,9 @@ def resolve(path: Optional[str]) -> Path:
 
 def _check_removable(path: Path, action: str) -> None:
     """Refuse moving/deleting the output folder or the trash folder itself."""
-    if path == OUTPUT_ROOT:
+    if _same_path(path, OUTPUT_ROOT):
         raise StorageError(f"The Murf output folder itself cannot be {action}.")
-    if path == trash_dir():
+    if _same_path(path, trash_dir()):
         raise StorageError(
             f"The trash folder cannot be {action}. The user can empty it manually."
         )
@@ -171,12 +185,12 @@ def validate_project(project: Optional[str]) -> Optional[Path]:
     if not project:
         return None
     folder = resolve(project)
-    if folder == OUTPUT_ROOT:
+    if _same_path(folder, OUTPUT_ROOT):
         raise StorageError(
             "The project must be a folder inside the output folder, not the output "
             f"folder itself, e.g. {display_path(OUTPUT_ROOT)}/my-project."
         )
-    if folder == trash_dir() or _in_trash(folder):
+    if _same_path(folder, trash_dir()) or _in_trash(folder):
         raise StorageError("Projects cannot be inside the trash folder.")
     if folder.exists() and not folder.is_dir():
         raise StorageError(f"Project path {folder} is a file, not a folder.")
@@ -372,13 +386,23 @@ def move(source: Path, destination: Path, overwrite: bool) -> str:
     _check_removable(source, "moved")
     if not source.exists():
         raise StorageError(f"{source} does not exist.")
-    if destination.is_dir():  # like `mv`: moving into an existing folder
-        destination = destination / source.name
     # Compare strings: WindowsPath equality ignores case, which would skip case-only renames.
     if str(destination) == str(source):
         return f"{source} is already there."
-    if source.is_dir() and source in destination.parents:
-        raise StorageError("A folder cannot be moved into itself.")
+    # A destination differing only in case (proj -> Proj) is the source itself on a
+    # case-insensitive disk (macOS, Windows): rename it, never treat it as a folder to
+    # move into. Treating it as one would copy the folder into itself and then delete it.
+    if not _same_file(source, destination) and destination.is_dir():
+        destination = destination / source.name  # like `mv`: moving into an existing folder
+        if str(destination) == str(source):
+            return f"{source} is already there."
+    if source.is_dir() and _is_inside(destination, source):
+        raise StorageError(
+            f"A folder cannot be moved into itself: {destination} is inside {source} "
+            "(folder names that differ only in upper/lower case are "
+            "the same folder on this disk). To rename the folder, pass the new full path "
+            f"next to it, e.g. {source.parent / ('renamed-' + source.name)}."
+        )
     if source.is_file():
         _check_file_type_kept(source, destination)
     check_portable_names(destination)

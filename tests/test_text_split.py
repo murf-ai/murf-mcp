@@ -106,3 +106,13 @@ def _check_random_text(rng: random.Random) -> None:
         # Only a chunk made of a single oversized tag may exceed the limit.
         if len(chunk) > limit:
             assert PAUSE_TAG.search(chunk) and len(chunk) <= limit + len("[pause 0.5s]")
+
+
+def test_long_punctuation_runs_split_in_linear_time():
+    import time
+
+    for text in ("." * 100_000 + "x", "!" * 100_000 + "a", "." + ")" * 100_000 + "x"):
+        started = time.perf_counter()
+        chunks = split_text(text)
+        assert time.perf_counter() - started < 1.0
+        assert "".join(chunks) == text

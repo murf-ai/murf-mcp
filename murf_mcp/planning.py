@@ -5,15 +5,17 @@ Every problem is collected and reported at once, in plain text, so the model can
 the whole request in one retry instead of discovering errors one API call at a time.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from murf import ApiVoice
 from rapidfuzz import process
 
+from murf_mcp import config
 from murf_mcp.config import ZERO_RETENTION_MODEL
 from murf_mcp.model import Speaker, Turn
-from murf_mcp.text_split import MAX_CHARS_PER_REQUEST, has_speech
+from murf_mcp.text_split import MAX_CHARS_PER_REQUEST, PAUSE_TAG, has_speech
 from murf_mcp.utils import search_voice
 
 DEFAULT_VOICE_ID = "en-US-natalie"
@@ -300,6 +302,41 @@ def plan_turns(
                 )
             )
     return plans
+
+
+# Fast narration (~180 words a minute) is about 1,000 characters a minute, so this
+# estimate errs towards allowing more text, never towards refusing a request that fits.
+CHARS_PER_MINUTE = 1000
+_PAUSE_SECONDS = re.compile(r"\[\s*pause\s+(\d{1,4}(?:\.\d{1,3})?)\s*s\s*\]", re.IGNORECASE)
+
+
+def estimate_minutes(turns: Sequence[Turn]) -> float:
+    """Rough length of the audio a request would produce, from its text alone."""
+    seconds = 0.0
+    for turn in turns:
+        if turn.audio_duration:
+            seconds += turn.audio_duration
+            continue
+        pauses = sum(min(5.0, float(m.group(1))) for m in _PAUSE_SECONDS.finditer(turn.text))
+        speech = len(PAUSE_TAG.sub("", turn.text))
+        seconds += speech * 60 / CHARS_PER_MINUTE + pauses
+    return seconds / 60
+
+
+def check_length(turns: Sequence[Turn]) -> None:
+    """Refuse requests longer than config.MAX_AUDIO_MINUTES. Raises RequestError."""
+    limit = config.MAX_AUDIO_MINUTES
+    minutes = estimate_minutes(turns)
+    if minutes > limit:
+        raise RequestError(
+            [
+                f"This request would make about {minutes:.0f} minutes of audio; one "
+                f"text_to_speech call can make at most {limit} minutes. Nothing was "
+                "generated and no characters were used. Tell the user, and ask whether "
+                f"to generate it in parts of up to {limit} minutes each (one call per "
+                "part, in the same project) before doing so."
+            ]
+        )
 
 
 def plan_request(

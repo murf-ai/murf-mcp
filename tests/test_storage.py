@@ -115,6 +115,38 @@ def test_case_only_rename(root):
     assert (root / "A.txt").read_text() == "keep" and _trash_items(root) == []
 
 
+@pytest.mark.skipif(
+    not Path(__file__).with_name(Path(__file__).name.upper()).exists(), reason="case-sensitive file system"
+)
+def test_case_only_folder_rename_keeps_contents(root):
+    (root / "proj").mkdir()
+    (root / "proj" / "a.mp3").write_bytes(b"x")
+    manage_action("move", f"{root}/proj", destination=f"{root}/Proj")
+    assert [p.name for p in root.iterdir()] == ["Proj"]
+    assert (root / "Proj" / "a.mp3").read_bytes() == b"x"
+
+
+@pytest.mark.skipif(
+    not Path(__file__).with_name(Path(__file__).name.upper()).exists(), reason="case-sensitive file system"
+)
+def test_case_variant_folder_into_itself_is_refused(root):
+    (root / "proj").mkdir()
+    (root / "proj" / "a.mp3").write_bytes(b"x")
+    with pytest.raises(StorageError, match="into itself"):
+        manage_action("move", f"{root}/proj", destination=f"{root}/PROJ/sub")
+    assert (root / "proj" / "a.mp3").read_bytes() == b"x"
+
+
+@pytest.mark.skipif(
+    not Path(__file__).with_name(Path(__file__).name.upper()).exists(), reason="case-sensitive file system"
+)
+def test_trash_cannot_be_moved_with_other_casing(root):
+    (root / "trash").mkdir()
+    (root / "p").mkdir()
+    with pytest.raises(StorageError, match="trash"):
+        manage_action("move", f"{root}/TRASH", destination=f"{root}/p/x")
+
+
 # ----------------------------------------------------------------------------- read tools
 
 

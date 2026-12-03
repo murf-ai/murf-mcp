@@ -3,11 +3,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from murf_mcp.setup_docs_mcp.constants import SERVER_NAME
+from murf_mcp.setup_docs_mcp.fileio import write_atomic
 
 
 def _read_object(path: Path) -> dict[str, Any] | None:
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except OSError:
         return None
     if not raw.strip():
@@ -70,6 +71,5 @@ def upsert_server(
 
     if dry_run:
         return action
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    write_atomic(path, json.dumps(data, indent=2) + "\n")
     return action

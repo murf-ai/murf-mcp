@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from murf_mcp.setup_docs_mcp.constants import DOCS_MCP_URL, SERVER_NAME
+from murf_mcp.setup_docs_mcp.fileio import write_atomic
 
 _TABLE = f"""
 [mcp_servers.{SERVER_NAME}]
@@ -100,6 +101,24 @@ def _strip_our_tables(text: str, name: str) -> tuple[str, bool]:
     return "".join(out), removed
 
 
+def _check_result(new_text: str, path: Path, name: str) -> None:
+    """
+    Never write a file Codex can't load. The old entry may be written in a form the
+    header scan doesn't remove (an inline table, dotted keys), and adding ours would
+    then duplicate the key and break the whole config.
+    """
+    try:
+        data = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(
+            f"Could not update {path} safely ({exc}); it was left unchanged. Remove the "
+            f"existing '{name}' entry under mcp_servers and run setup again."
+        ) from exc
+    entry = data.get("mcp_servers", {}).get(name, {})
+    if entry.get("url") != DOCS_MCP_URL:
+        raise ValueError(f"Could not update {path} safely; it was left unchanged.")
+
+
 def upsert_server(
     path: Path,
     *,
@@ -132,11 +151,11 @@ def upsert_server(
         stripped, _ = _strip_our_tables(text, name)
         stripped = stripped.rstrip("\n")
         new_text = f"{stripped}\n\n{block}" if stripped else block
+        _check_result(new_text, path, name)
         if not dry_run:
-            path.write_text(new_text, encoding="utf-8")
+            write_atomic(path, new_text)
         return "updated" if existed else "merged"
 
     if not dry_run:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(block, encoding="utf-8")
+        write_atomic(path, block)
     return "created"
