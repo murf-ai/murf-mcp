@@ -88,12 +88,22 @@ def resolve(path: Optional[str]) -> Path:
             f"'{path}' is not a full path. Use a full path inside "
             f"{display_path(OUTPUT_ROOT)}, e.g. {example}."
         )
+    if os.name == "nt":
+        # Check names before resolving: Windows reads "a:b.txt" as a data stream, and
+        # resolve() can turn it into a path outside the root with a misleading error.
+        for part in candidate.parts[1:]:
+            _check_name(part)
     resolved = candidate.resolve()
     if resolved != OUTPUT_ROOT and OUTPUT_ROOT not in resolved.parents:
         raise StorageError(
             f"Permission denied: {path} is outside the Murf output folder. This server "
             f"can only access files inside {display_path(OUTPUT_ROOT)}."
         )
+    if resolved.name != candidate.name and resolved.name.casefold() == candidate.name.casefold():
+        # Windows resolve() returns the on-disk casing of an existing entry; keep the
+        # requested casing so a case-only rename (a.txt -> A.txt) is not lost. Same
+        # parent, so the path stays inside the root.
+        resolved = resolved.with_name(candidate.name)
     return resolved
 
 
@@ -124,16 +134,16 @@ def check_portable_names(path: Path) -> None:
     created, so projects stay usable everywhere and errors are clear.
     """
     for part in path.relative_to(OUTPUT_ROOT).parts:
-        stem = part.split(".")[0].upper()
-        if (
-            _INVALID_NAME_CHARS.search(part)
-            or part.endswith((".", " "))
-            or stem in _WINDOWS_RESERVED
-        ):
-            raise StorageError(
-                f"'{part}' is not a valid file or folder name on every OS. Avoid "
-                '<>:"|?*\\, trailing dots or spaces, and names like CON, NUL, COM1.'
-            )
+        _check_name(part)
+
+
+def _check_name(part: str) -> None:
+    stem = part.split(".")[0].upper()
+    if _INVALID_NAME_CHARS.search(part) or part.endswith((".", " ")) or stem in _WINDOWS_RESERVED:
+        raise StorageError(
+            f"'{part}' is not a valid file or folder name on every OS. Avoid "
+            '<>:"|?*\\, trailing dots or spaces, and names like CON, NUL, COM1.'
+        )
 
 
 def _folder_stamp(now: datetime) -> str:
