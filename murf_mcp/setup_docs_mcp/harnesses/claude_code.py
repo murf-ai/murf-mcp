@@ -20,8 +20,9 @@ def detect() -> DetectInfo:
     return detect_harness("claude", claude_code_json_candidates())
 
 
-def _via_cli(binary: str) -> None:
-    run_cli(
+def _via_cli(binary: str) -> bool:
+    """True when the CLI added the server itself (then its config is not touched)."""
+    code, _ = run_cli(
         [
             binary,
             "mcp",
@@ -34,6 +35,7 @@ def _via_cli(binary: str) -> None:
             DOCS_MCP_URL,
         ]
     )
+    return code == 0
 
 
 def _via_file(dry_run: bool = False) -> InstallResult:
@@ -49,8 +51,8 @@ def _via_file(dry_run: bool = False) -> InstallResult:
 
 def install(dry_run: bool = False) -> InstallResult:
     info = detect()
-    if info.binary and not dry_run:
-        _via_cli(info.binary)
+    if info.binary and not dry_run and _via_cli(info.binary):
+        return InstallResult(ID, LABEL, True, "updated", "added with `claude mcp add`")
     file_result = _via_file(dry_run=dry_run)
     if file_result.ok:
         return file_result
@@ -60,6 +62,6 @@ def install(dry_run: bool = False) -> InstallResult:
             LABEL,
             False,
             None,
-            "claude mcp add failed and no mcpServers object found to merge",
+            "`claude mcp add` failed and no mcpServers object found to merge",
         )
     return file_result

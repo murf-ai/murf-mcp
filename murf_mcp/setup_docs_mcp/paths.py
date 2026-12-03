@@ -1,7 +1,8 @@
 import os
-import shutil
 import sys
 from pathlib import Path
+
+from murf_mcp.setup_docs_mcp.fileio import find_executable
 
 
 def home() -> Path:
@@ -9,7 +10,7 @@ def home() -> Path:
 
 
 def which(name: str) -> str | None:
-    return shutil.which(name)
+    return find_executable(name)
 
 
 def env_path(name: str) -> Path | None:
